@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sysy-ig-auto-dm",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "triggers": {
+    "crons": [
+      "*/5 * * * *"
+    ]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STATE_KV",
+      "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+    }
+  ],
+  "vars": {
+    "IG_USER_ID": "YOUR_IG_BUSINESS_USER_ID",
+    "OWN_USERNAME": "your_instagram_username",
+    "SHEET_CSV_URL": "https://docs.google.com/spreadsheets/d/e/YOUR_PUBLISHED_SHEET_ID/pub?output=csv"
+  }
+}
