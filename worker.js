@@ -140,11 +140,12 @@ async function loadRules(env) {
   if (!expected.every((name, i) => (rows[0][i] || "").trim().toLowerCase() === name)) {
     throw new Error("Invalid CSV headers: expected keywords,dm_message,active,media_id");
   }
+  if (rows[0][4] && rows[0][4].trim().toLowerCase() !== "dm_variants") throw new Error("Invalid fifth CSV header: expected dm_variants");
   if (rows.length < 2) return [];
 
   const rules = [];
   for (let i = 1; i < rows.length; i++) {
-    const [rawKeywords = "", rawMessage = "", rawActive = "", rawMediaId = ""] = rows[i];
+    const [rawKeywords = "", rawMessage = "", rawActive = "", rawMediaId = "", rawVariants = ""] = rows[i];
     const active = rawActive.trim().toUpperCase();
     if (rows[i].every((cell) => !cell.trim())) continue;
     if (!["YES", "TRUE", "1", "NO", "FALSE", "0"].includes(active)) {
@@ -160,7 +161,8 @@ async function loadRules(env) {
     const mediaId = rawMediaId.trim();
 
     if (keywords.length > 0 && dmMessage) {
-      rules.push({ keywords, dmMessage, mediaId });
+      const variants = [dmMessage, ...rawVariants.split("|||").map((value) => value.trim()).filter(Boolean)];
+      rules.push({ keywords, dmMessage, mediaId, variants: [...new Set(variants)] });
     }
   }
   return rules;
@@ -312,6 +314,7 @@ async function loadState(env) {
     mediaOffset: Number.isInteger(raw.mediaOffset) && raw.mediaOffset >= 0 ? raw.mediaOffset : 0,
     mediaCursor: typeof raw.mediaCursor === "string" ? raw.mediaCursor : null,
     commentCursors: raw.commentCursors && typeof raw.commentCursors === "object" ? raw.commentCursors : {},
+    autoPaused: raw.autoPaused === true,
   };
   // Import once and atomically, including empty state, without storing a large legacy blob.
   if (importing) await saveState(env, state);
@@ -423,7 +426,7 @@ function buildDmPayload(cid, dmMessage) {
   };
 }
 
-async function runSweep(env, dryRun = false, maxOverride = 0) {
+async function runSweep(env, dryRun = false, maxOverride = 0, target = null) {
   const config = getConfig(env);
   const maxSendsThisRun = maxOverride > 0 ? Math.min(maxOverride, config.maxSends) : config.maxSends;
   const token = (env.IG_ACCESS_TOKEN || "").trim();
@@ -440,6 +443,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
     recordUncertain(state, state.pendingDm);
     await saveState(env, state);
   }
+  if (!dryRun && state.autoPaused) return { ok: true, paused: true, reason: "Automation is paused", sentThisRun: 0 };
   if (!dryRun && state.halted) return { ok: false, paused: true, reason: state.halted.reason, sentThisRun: 0 };
   if (!dryRun && Object.keys(state.rejected).length >= 3000) return { ok: false, paused: true, reason: "Too many rejected comments; review them before continuing", sentThisRun: 0 };
   if (!dryRun && state.uncertain.length >= 1000) return { ok: false, paused: true, reason: "Too many unresolved uncertain sends; review them before continuing", sentThisRun: 0 };
@@ -459,17 +463,22 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
   const mediaPath = `${encodeURIComponent(igUserId)}/media`;
   const firstMediaUrl = `${base}/${mediaPath}?fields=id,timestamp,media_product_type&limit=25`;
   let mediaUrl = firstMediaUrl;
-  if (state.mediaCursor) {
+  if (!target && state.mediaCursor) {
     try { mediaUrl = safePagingUrl(state.mediaCursor, base, mediaPath); }
     catch {
-      // A version/login change invalidates old cursors. Never follow the old URL.
       state.mediaCursor = null;
       state.mediaOffset = 0;
       if (!dryRun) await saveState(env, state);
     }
   }
   try {
-    mediaRes = await apiFetch(mediaUrl, token);
+    if (target) {
+      const item = await apiFetch(`${base}/${encodeURIComponent(target.mediaId)}?fields=id,media_product_type`, token);
+      if (String(item.id || "") !== target.mediaId) throw new Error("Webhook media response does not match event");
+      mediaRes = { data: [item] };
+    } else {
+      mediaRes = await apiFetch(mediaUrl, token);
+    }
   } catch (err) {
     if (!dryRun && isRateLimitError(err.message)) {
       state.cooldownUntil = Math.floor(Date.now() / 1000) + config.cooldownSec;
@@ -481,8 +490,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
       await saveState(env, state);
       return { ok: false, paused: true, reason: state.halted.reason, sentThisRun: 0 };
     }
-    // Expired paging cursors are reset for the next sweep, not retried in a loop.
-    if (!dryRun && state.mediaCursor && err.httpStatus >= 400 && err.httpStatus < 500) {
+    if (!dryRun && !target && state.mediaCursor && err.httpStatus >= 400 && err.httpStatus < 500) {
       state.mediaCursor = null;
       state.mediaOffset = 0;
       await saveState(env, state);
@@ -490,9 +498,9 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
     throw err;
   }
   const allReels = (mediaRes.data || []).filter((m) => m.media_product_type === "REELS");
-  const offset = state.mediaOffset < allReels.length ? state.mediaOffset : 0;
+  const offset = !target && state.mediaOffset < allReels.length ? state.mediaOffset : 0;
   const mediaList = allReels.slice(offset, offset + config.maxReels);
-  const followingMedia = safePagingUrl(mediaRes.paging?.next, base, mediaPath);
+  const followingMedia = target ? null : safePagingUrl(mediaRes.paging?.next, base, mediaPath);
   const nextOffset = offset + mediaList.length;
   const moreMedia = nextOffset < allReels.length || !!followingMedia;
   for (const media of mediaList) {
@@ -515,8 +523,9 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
     }
     stateDirty = true;
   }
-  let sentThisRun = 0, scannedComments = 0, skippedOwner = 0, reelsScanned = 0;
+  let sentThisRun = 0, scannedComments = 0, skippedOwner = 0, skippedComments = 0, reelsScanned = 0;
   let moreComments = false;
+  let targetRetryAt = 0;
   let rateLimited = false;
   const actions = [];
   let subrequestBudget = 42;
@@ -539,9 +548,9 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
       reelsScanned++;
       const messagedUsers = new Set(state.usersByMedia[mediaId] || []);
       const fields = encodeURIComponent("id,text,username,timestamp,from,replies{id,username,from}");
-      const firstCommentsUrl = `${base}/${mediaId}/comments?fields=${fields}&limit=100`;
+      const firstCommentsUrl = target ? `${base}/${encodeURIComponent(target.commentId)}?fields=${fields}` : `${base}/${mediaId}/comments?fields=${fields}&limit=100`;
       let nextUrl = firstCommentsUrl;
-      if (state.commentCursors[mediaId]) {
+      if (!target && state.commentCursors[mediaId]) {
         try { nextUrl = safePagingUrl(state.commentCursors[mediaId], base, `${mediaId}/comments`); }
         catch {
           delete state.commentCursors[mediaId];
@@ -554,8 +563,14 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
         subrequestBudget--;
         try {
           const result = await apiFetch(nextUrl, token);
-          comments.push(...(result.data || []));
-          nextUrl = safePagingUrl(result.paging?.next, base, `${mediaId}/comments`);
+          if (target) {
+            if (String(result.id || "") !== target.commentId) throw new Error("Webhook comment response does not match event");
+            comments.push(result);
+            nextUrl = null;
+          } else {
+            comments.push(...(result.data || []));
+            nextUrl = safePagingUrl(result.paging?.next, base, `${mediaId}/comments`);
+          }
           pages++;
         } catch (err) {
           if (!dryRun && isRateLimitError(err.message)) {
@@ -592,21 +607,28 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
         const userId = c.from?.id ? String(c.from.id) : "";
         const userKeys = [...new Set([username.toLowerCase(), userId].filter(Boolean))];
         const userKey = userKeys[0] || "";
-        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cid) || Object.hasOwn(Object.prototype, cid) || processedSet.has(cid)) continue;
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cid) || Object.hasOwn(Object.prototype, cid) || processedSet.has(cid)) { skippedComments++; continue; }
         if (!userKey || userKeys.some((key) => key.length > 300) || c.replies?.paging?.next) {
           actions.push({ warn: `Skipped ${cid}: missing user identity or incomplete replies` });
+          skippedComments++;
           continue;
         }
         const rejection = state.rejected[cid];
-        if (rejection && (rejection.blocked || rejection.nextAt > nowSec)) continue;
+        if (rejection && (rejection.blocked || rejection.nextAt > nowSec)) {
+          if (target && !rejection.blocked) targetRetryAt = rejection.nextAt;
+          skippedComments++;
+          continue;
+        }
         if ((ownUser && username.toLowerCase() === ownUser) || (userId && userId === igUserId)) {
           if (!dryRun) markProcessed(cid);
+          skippedComments++;
           continue;
         }
         // Invalid or future timestamps are not permanently marked: Meta may correct them.
-        if (!isWithin7Days(c.timestamp)) continue;
+        if (!isWithin7Days(c.timestamp)) { skippedComments++; continue; }
         if (ownerAlreadyReplied(c, ownUser, igUserId)) {
           skippedOwner++;
+          skippedComments++;
           for (const key of userKeys) messagedUsers.add(key);
           if (!dryRun) {
             markProcessed(cid);
@@ -615,6 +637,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
           continue;
         }
         if (userKeys.some((key) => messagedUsers.has(key))) {
+          skippedComments++;
           for (const key of userKeys) messagedUsers.add(key);
           if (!dryRun) {
             markProcessed(cid);
@@ -624,7 +647,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
         }
         // Unmatched comments remain eligible when rules are changed later.
         const rule = findMatchingRule(text, mediaId, rules);
-        if (!rule) continue;
+        if (!rule) { skippedComments++; continue; }
         const publicReply = PUBLIC_REPLIES[Math.floor(Math.random() * PUBLIC_REPLIES.length)];
         if (dryRun) {
           actions.push({ dryRun: true, mediaId, user: `@${username}`, comment: text.slice(0, 40), publicReply });
@@ -639,7 +662,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
         await checkpoint();
         subrequestBudget--;
         try {
-          await apiFetch(`${base}/${encodeURIComponent(igUserId)}/messages`, token, "POST", buildDmPayload(cid, rule.dmMessage));
+          await apiFetch(`${base}/${encodeURIComponent(igUserId)}/messages`, token, "POST", buildDmPayload(cid, (rule.variants || [rule.dmMessage])[Math.floor(Math.random() * (rule.variants || [rule.dmMessage]).length)]));
         } catch (err) {
           actions.push({ error: `DM failed for @${username} (${cid}): ${err.message}` });
           if (err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408) {
@@ -690,7 +713,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
         }
       }
       if (!pageComplete || state.pendingDm || state.halted || rateLimited) moreComments = true;
-      if (!dryRun && pageComplete && !state.pendingDm && !state.halted && !rateLimited) {
+      if (!target && !dryRun && pageComplete && !state.pendingDm && !state.halted && !rateLimited) {
         if (nextUrl) state.commentCursors[mediaId] = nextUrl;
         else delete state.commentCursors[mediaId];
         stateDirty = true;
@@ -698,7 +721,7 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
       if (state.pendingDm || state.halted) break;
     }
   } finally {
-    if (!dryRun) {
+    if (!dryRun && !target) {
       const progress = offset + reelsScanned;
       if (progress < allReels.length) state.mediaOffset = progress;
       else { state.mediaOffset = 0; state.mediaCursor = followingMedia; }
@@ -706,7 +729,59 @@ async function runSweep(env, dryRun = false, maxOverride = 0) {
     }
     await checkpoint();
   }
-  return { ok: !state.halted && !actions.some((action) => action.error || action.warn), dryRun, rateLimited, activeRules: rules.length, reelsScanned, commentsScanned: scannedComments, pagination: { moreMedia: moreMedia || offset + reelsScanned < allReels.length, moreComments }, skippedOwnerReplied: skippedOwner, sentThisRun, sentLastHour: state.sentTs.length, hourlyCap: config.maxHourly, actions };
+  return { ok: !state.halted && !actions.some((action) => action.error || action.warn), paused: !!targetRetryAt, retryAt: targetRetryAt || null, dryRun, rateLimited, activeRules: rules.length, reelsScanned, commentsScanned: scannedComments, pagination: { moreMedia: moreMedia || offset + reelsScanned < allReels.length, moreComments }, skippedOwnerReplied: skippedOwner, skippedComments, sentThisRun, sentLastHour: state.sentTs.length, hourlyCap: config.maxHourly, actions };
+}
+
+const MAX_WEBHOOK_QUEUE = 1000;
+const MAX_WEBHOOK_BYTES = 256 * 1024;
+
+async function readLimitedBody(request, limit) {
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > limit) { await reader.cancel(); return null; }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+  return body;
+}
+
+function validEventId(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value) && !Object.hasOwn(Object.prototype, value);
+}
+
+async function verifyWebhookSignature(secret, signature, bytes) {
+  if (!secret || !/^sha256=[a-f0-9]{64}$/i.test(signature || "")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const digest = Uint8Array.from(signature.slice(7).match(/../g), (hex) => parseInt(hex, 16));
+  return crypto.subtle.verify("HMAC", key, digest, bytes);
+}
+
+function webhookEvents(payload, accountId) {
+  if (payload?.object !== "instagram" || !Array.isArray(payload.entry)) throw new Error("Invalid webhook payload");
+  const events = [];
+  for (const entry of payload.entry) {
+    if (String(entry.id || "") !== accountId || !Array.isArray(entry.changes)) continue;
+    for (const change of entry.changes) {
+      const value = change?.value;
+      const commentId = String(value?.id || value?.comment_id || "");
+      const mediaId = String(value?.media?.id || "");
+      const type = value?.media?.media_product_type;
+      if (change?.field !== "comments" || value?.parent_id || !validEventId(commentId) || !validEventId(mediaId)) continue;
+      if (type && type !== "REELS") continue;
+      events.push({ commentId, mediaId });
+    }
+  }
+  return events;
 }
 
 // One named Durable Object serializes cron, manual runs and status across all isolates.
@@ -717,6 +792,112 @@ export class SweepCoordinator {
     this.busy = false;
   }
 
+  async issue(kind, message) {
+    const now = Date.now();
+    const previous = await this.ctx.storage.get("issues") || [];
+    if (previous.some((issue) => issue.kind === kind && issue.message === message && now - Date.parse(issue.at) < 30 * 60 * 1000)) return;
+    const issues = [{ kind, message, at: new Date(now).toISOString() }, ...previous].slice(0, 30);
+    await this.ctx.storage.put("issues", issues);
+    const attempts = await this.ctx.storage.get("alertAttempts") || {};
+    if (attempts[kind] && now - attempts[kind] < 30 * 60 * 1000) return;
+    const address = (this.env.ALERT_WEBHOOK_URL || "").trim();
+    if (!address) return;
+    attempts[kind] = now;
+    await this.ctx.storage.put("alertAttempts", attempts);
+    try {
+      const url = new URL(address);
+      if (url.protocol !== "https:" || url.username || url.password || !url.hostname.includes(".") || /^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/i.test(url.hostname) || url.hostname.includes(":")) throw new Error("invalid alert destination");
+      const text = `Sysy Auto-DM: ${message}`;
+      const response = await fetch(url.toString(), { method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "sysy.alert", text, content: text }) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await this.ctx.storage.put("alertDelivery", { ok: true, at: new Date().toISOString() });
+    } catch {
+      await this.ctx.storage.put("alertDelivery", { ok: false, at: new Date().toISOString(), error: "Alert delivery failed; check the configured destination." });
+    }
+  }
+
+  async executeSweep(dry, max, target = null) {
+    try {
+      const result = await runSweep(this.env, dry, max, target);
+      if (!dry) {
+        const warnings = result.actions?.filter((action) => action.error || action.warn).length || 0;
+        const summary = { at: new Date().toISOString(), ok: result.ok !== false, paused: !!result.paused, rateLimited: !!result.rateLimited, sent: result.sentThisRun || 0, warnings, pagination: result.pagination || null, reason: result.reason || null, source: target ? "webhook" : "sweep" };
+        await this.ctx.storage.put("lastRun", summary);
+        if (!summary.ok || warnings) await this.ctx.storage.put("lastFailure", summary);
+        const stats = await this.ctx.storage.get("stats") || { startedAt: summary.at, days: {} };
+        const day = summary.at.slice(0, 10);
+        const counts = stats.days[day] || { sent: 0, skipped: 0, errors: 0, runs: 0 };
+        counts.sent += result.sentThisRun || 0;
+        counts.skipped += result.skippedComments || 0;
+        counts.errors += warnings || (summary.ok ? 0 : 1);
+        counts.runs++;
+        stats.days[day] = counts;
+        for (const key of Object.keys(stats.days).sort().slice(0, -30)) delete stats.days[key];
+        await this.ctx.storage.put("stats", stats);
+        if (result.rateLimited) await this.issue("rate_limit", "Meta rate limit reached; automation is cooling down.");
+        else if (result.ok === false || warnings) await this.issue("delivery", result.paused ? "Automation needs attention before it can continue." : "A delivery needs attention; review the dashboard.");
+      }
+      return result;
+    } catch (err) {
+      if (!dry) {
+        const failure = { at: new Date().toISOString(), ok: false, error: err.message, source: target ? "webhook" : "sweep" };
+        await this.ctx.storage.put("lastRun", failure);
+        await this.ctx.storage.put("lastFailure", failure);
+        const stats = await this.ctx.storage.get("stats") || { startedAt: failure.at, days: {} };
+        const day = failure.at.slice(0, 10);
+        const counts = stats.days[day] || { sent: 0, skipped: 0, errors: 0, runs: 0 };
+        counts.errors++; counts.runs++; stats.days[day] = counts;
+        for (const key of Object.keys(stats.days).sort().slice(0, -30)) delete stats.days[key];
+        await this.ctx.storage.put("stats", stats);
+        await this.issue(/sheet|csv/i.test(err.message) ? "sheet" : "run", /sheet|csv/i.test(err.message) ? "Google Sheet is unavailable or invalid." : "Automation failed; review the dashboard.");
+      }
+      throw err;
+    }
+  }
+
+  async alarm() {
+    if (this.busy) { await this.ctx.storage.setAlarm(Date.now() + 5000); return; }
+    this.busy = true;
+    try {
+      let queue = await this.ctx.storage.get("webhookQueue") || [];
+      const now = Date.now();
+      const index = queue.findIndex((item) => (item.nextAt || 0) <= now);
+      if (index >= 0) {
+        const item = queue[index];
+        let complete = false;
+        try {
+          if (now - item.receivedAt > 7 * 86400 * 1000) {
+            complete = true;
+            await this.issue("webhook", "A webhook event expired before it could be processed.");
+          } else {
+            const result = await this.executeSweep(false, 1, item);
+            complete = !result.paused && !result.rateLimited && result.ok !== false;
+            if (!complete) {
+              item.nextAt = result.retryAt ? Math.max(now + 1000, result.retryAt * 1000) : now + (result.paused ? 15 : 10) * 60 * 1000;
+              if (!result.paused) item.attempts = (item.attempts || 0) + 1;
+            }
+          }
+        } catch {
+          item.attempts = (item.attempts || 0) + 1;
+          item.nextAt = now + Math.min(60, 2 ** item.attempts) * 60 * 1000;
+        }
+        if ((item.attempts || 0) >= 5) {
+          complete = true;
+          await this.issue("webhook", "A webhook event could not be processed after repeated attempts.");
+        }
+        if (complete) {
+          queue.splice(index, 1);
+          const seen = (await this.ctx.storage.get("webhookSeen") || []).filter((event) => now - event.at < 7 * 86400 * 1000);
+          seen.push({ commentId: item.commentId, mediaId: item.mediaId, at: now });
+          await this.ctx.storage.put("webhookSeen", seen.slice(-5000));
+        }
+        await this.ctx.storage.put("webhookQueue", queue);
+      }
+      queue = await this.ctx.storage.get("webhookQueue") || [];
+      if (queue.length) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, Math.min(...queue.map((item) => item.nextAt || 0))));
+    } finally { this.busy = false; }
+  }
+
   async fetch(request) {
     if (this.busy) return Response.json({ ok: false, error: "A sweep or status request is already running" }, { status: 409 });
     this.busy = true;
@@ -724,29 +905,53 @@ export class SweepCoordinator {
       const url = new URL(request.url);
       if (url.pathname === "/run") {
         const dry = url.searchParams.get("dry") === "1";
-        try {
-          const result = await runSweep(this.env, dry, parseInt(url.searchParams.get("max") || "0", 10) || 0);
-          if (!dry) {
-            const warnings = result.actions?.filter((action) => action.error || action.warn).length || 0;
-            const summary = { at: new Date().toISOString(), ok: result.ok !== false, paused: !!result.paused, rateLimited: !!result.rateLimited, sent: result.sentThisRun || 0, warnings, pagination: result.pagination || null, reason: result.reason || null };
-            await this.ctx.storage.put("lastRun", summary);
-            if (!summary.ok || warnings) await this.ctx.storage.put("lastFailure", summary);
-          }
-          return Response.json(result);
-        } catch (err) {
-          if (!dry) {
-            const failure = { at: new Date().toISOString(), ok: false, error: err.message };
-            await this.ctx.storage.put("lastRun", failure);
-            await this.ctx.storage.put("lastFailure", failure);
-          }
-          throw err;
+        return Response.json(await this.executeSweep(dry, parseInt(url.searchParams.get("max") || "0", 10) || 0));
+      }
+      if (url.pathname === "/webhook-queue") {
+        const events = await request.json();
+        if (!Array.isArray(events) || events.length > 100 || events.some((item) => !validEventId(item.commentId) || !validEventId(item.mediaId))) return Response.json({ ok: false }, { status: 400 });
+        const now = Date.now();
+        const queue = await this.ctx.storage.get("webhookQueue") || [];
+        const seen = (await this.ctx.storage.get("webhookSeen") || []).filter((event) => now - event.at < 7 * 86400 * 1000);
+        const fresh = events.filter((item, i) => !queue.some((q) => q.commentId === item.commentId && q.mediaId === item.mediaId) && !seen.some((q) => q.commentId === item.commentId && q.mediaId === item.mediaId) && events.findIndex((q) => q.commentId === item.commentId && q.mediaId === item.mediaId) === i);
+        if (queue.length + fresh.length > MAX_WEBHOOK_QUEUE) return Response.json({ ok: false, error: "Webhook queue is full" }, { status: 503 });
+        for (const item of fresh) queue.push({ ...item, receivedAt: now, nextAt: now, attempts: 0 });
+        if (fresh.length) {
+          await this.ctx.storage.put("webhookQueue", queue);
+          const recent = await this.ctx.storage.get("webhookRecent") || [];
+          for (const item of fresh) recent.unshift({ ...item, at: new Date(now).toISOString() });
+          await this.ctx.storage.put("webhookRecent", recent.slice(0, 50));
         }
+        // A duplicate delivery also repairs an interrupted queue write before acknowledgement.
+        if (queue.length) await this.ctx.storage.setAlarm(Math.max(now + 1000, Math.min(...queue.map((item) => item.nextAt || now))));
+        return Response.json({ ok: true, queued: fresh.length });
+      }
+      if (url.pathname === "/pause") {
+        const state = await loadState(this.env);
+        state.autoPaused = true;
+        await saveState(this.env, state);
+        return Response.json({ ok: true, autoPaused: true });
+      }
+      if (url.pathname === "/test-rule") {
+        let body;
+        try { body = await request.json(); } catch { return Response.json({ ok: false, error: "Expected JSON" }, { status: 400 }); }
+        if (typeof body?.text !== "string" || !body.text.trim() || body.text.length > 4000 || (body.mediaId != null && (typeof body.mediaId !== "string" || body.mediaId.length > 128))) return Response.json({ ok: false, error: "Enter a comment of up to 4000 characters" }, { status: 400 });
+        const rules = await loadRules(this.env);
+        const rule = findMatchingRule(body.text, (body.mediaId || "").trim(), rules);
+        return Response.json({ ok: true, matched: !!rule, rule: rule ? { keywords: rule.keywords, mediaId: rule.mediaId, variants: rule.variants } : null });
       }
       if (url.pathname === "/resume") {
         const state = await loadState(this.env);
         state.halted = null;
+        state.autoPaused = false;
         await saveState(this.env, state);
-        return Response.json({ ok: true });
+        const queued = await this.ctx.storage.get("webhookQueue") || [];
+        if (queued.length) {
+          for (const item of queued) item.nextAt = Math.min(item.nextAt || 0, Date.now());
+          await this.ctx.storage.put("webhookQueue", queued);
+          await this.ctx.storage.setAlarm(Date.now() + 1000);
+        }
+        return Response.json({ ok: true, autoPaused: false });
       }
       if (url.pathname === "/review") {
         let body;
@@ -775,7 +980,7 @@ export class SweepCoordinator {
         const state = await loadState(this.env);
         let rules = [];
         let sheet = { ok: true };
-        try { rules = await loadRules(this.env); } catch (err) { sheet = { ok: false, error: err.message }; }
+        try { rules = await loadRules(this.env); } catch (err) { sheet = { ok: false, error: err.message }; await this.issue("sheet", "Google Sheet is unavailable or invalid."); }
         const nowSec = Math.floor(Date.now() / 1000);
         let config;
         let configuration = { ok: true };
@@ -786,9 +991,9 @@ export class SweepCoordinator {
             const token = this.env.IG_ACCESS_TOKEN.trim();
             const identity = await apiFetch(`${getApiBase(token, this.env)}/${encodeURIComponent(this.env.IG_USER_ID || "me")}?fields=id`, token);
             tokenCheck = identity.id ? { state: "valid" } : { state: "inconclusive" };
-          } catch (err) { tokenCheck = { state: "failed", error: err.message }; }
+          } catch (err) { tokenCheck = { state: "failed", error: err.message }; await this.issue("token", "Meta connection check failed; review your token and permissions."); }
         }
-        return Response.json({ ok: sheet.ok && configuration.ok, sheet, configuration, activeRules: rules.length, rulesPreview: rules.map((r) => ({ keywords: r.keywords, hasMediaFilter: !!r.mediaId })), totalProcessedComments: state.processed.length, sentLastHour: state.sentTs.filter((t) => t >= nowSec - 3600 && t <= nowSec).length, hourlyCap: config?.maxHourly ?? null, cooldownMinutesRemaining: state.cooldownUntil > nowSec ? Math.ceil((state.cooldownUntil - nowSec) / 60) : 0, pendingDm: state.pendingDm, uncertain: state.uncertain, rejected: state.rejected, halted: state.halted, tokenCheck, lastRun: await this.ctx.storage.get("lastRun") || null, lastFailure: await this.ctx.storage.get("lastFailure") || null });
+        return Response.json({ ok: sheet.ok && configuration.ok, sheet, configuration, activeRules: rules.length, rulesPreview: rules.map((r) => ({ keywords: r.keywords, hasMediaFilter: !!r.mediaId, mediaId: r.mediaId, variants: r.variants })), totalProcessedComments: state.processed.length, sentLastHour: state.sentTs.filter((t) => t >= nowSec - 3600 && t <= nowSec).length, hourlyCap: config?.maxHourly ?? null, cooldownMinutesRemaining: state.cooldownUntil > nowSec ? Math.ceil((state.cooldownUntil - nowSec) / 60) : 0, pendingDm: state.pendingDm, uncertain: state.uncertain, rejected: state.rejected, halted: state.halted, autoPaused: state.autoPaused, tokenCheck, stats: await this.ctx.storage.get("stats") || { startedAt: null, days: {} }, issues: await this.ctx.storage.get("issues") || [], alertConfigured: !!this.env.ALERT_WEBHOOK_URL, alertDelivery: await this.ctx.storage.get("alertDelivery") || null, webhookConfigured: !!(this.env.META_APP_SECRET && this.env.WEBHOOK_VERIFY_TOKEN), webhookQueue: (await this.ctx.storage.get("webhookQueue") || []).length, webhookRecent: await this.ctx.storage.get("webhookRecent") || [], accountUsername: this.env.OWN_USERNAME && this.env.OWN_USERNAME !== "your_instagram_username" ? this.env.OWN_USERNAME : null, lastRun: await this.ctx.storage.get("lastRun") || null, lastFailure: await this.ctx.storage.get("lastFailure") || null });
       }
       return new Response("Not found", { status: 404 });
     } catch (err) {
@@ -834,13 +1039,48 @@ export default {
   // Admin secrets are accepted only in an Authorization header, never in URLs.
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/" && request.method === "GET") {
-      return new Response("Sysy IG Auto-DM Worker is running.", { headers: { "Cache-Control": "no-store" } });
+    if (url.pathname === "/health" && request.method === "GET") return new Response("Sysy IG Auto-DM Worker is running.", { headers: { "Cache-Control": "no-store" } });
+    if (["/", "/app.css", "/app.js"].includes(url.pathname) && request.method === "GET") {
+      if (!env.ASSETS) return new Response("Dashboard assets are not configured", { status: 503 });
+      const asset = await env.ASSETS.fetch(request);
+      const headers = new Headers(asset.headers);
+      const preview = /(?:^|\.)e2b\.app$/i.test(url.hostname);
+      const frameAncestors = preview ? "'self' https://arena.ai https://*.arena.ai https://*.e2b.app" : "'none'";
+      headers.set("Content-Security-Policy", `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`);
+      headers.set("X-Content-Type-Options", "nosniff");
+      if (url.pathname === "/") headers.set("Cache-Control", "no-store");
+      return new Response(asset.body, { status: asset.status, headers });
+    }
+    if (url.pathname === "/webhook") {
+      if (request.method === "GET") {
+        const token = (env.WEBHOOK_VERIFY_TOKEN || "").trim();
+        const provided = url.searchParams.get("hub.verify_token") || "";
+        const challenge = url.searchParams.get("hub.challenge") || "";
+        if (!token || !provided || provided.length > 1024 || url.searchParams.get("hub.mode") !== "subscribe" || !(await secretsEqual(provided, token))) return new Response("Forbidden", { status: 403 });
+        return new Response(challenge, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+      }
+      if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+      const appSecret = (env.META_APP_SECRET || "").trim();
+      const accountId = (env.IG_USER_ID || "").trim();
+      if (!appSecret || !accountId || accountId === "YOUR_IG_BUSINESS_USER_ID") return new Response("Webhook not configured", { status: 503 });
+      if (Number(request.headers.get("content-length") || 0) > MAX_WEBHOOK_BYTES) return new Response("Request too large", { status: 413 });
+      const bytes = await readLimitedBody(request, MAX_WEBHOOK_BYTES);
+      if (!bytes) return new Response("Request too large", { status: 413 });
+      if (!(await verifyWebhookSignature(appSecret, request.headers.get("X-Hub-Signature-256"), bytes))) return new Response("Forbidden", { status: 403 });
+      let events;
+      try { events = webhookEvents(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), accountId); }
+      catch { return new Response("Invalid payload", { status: 400 }); }
+      if (events.length > 100) return new Response("Too many events", { status: 413 });
+      if (!events.length) return new Response("EVENT_RECEIVED", { status: 200 });
+      try {
+        const queued = await coordinator(env).fetch("https://coordinator/webhook-queue", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(events) });
+        return queued.ok ? new Response("EVENT_RECEIVED", { status: 200 }) : new Response("Please retry", { status: 503 });
+      } catch { return new Response("Please retry", { status: 503 }); }
     }
     if (url.searchParams.has("secret")) {
       return Response.json({ ok: false, error: "URL secrets are not accepted. Use Authorization: Bearer." }, { status: 400, headers: { "Cache-Control": "no-store" } });
     }
-    if (!["/status", "/run", "/resume", "/review"].includes(url.pathname)) return new Response("Not found", { status: 404 });
+    if (!["/status", "/run", "/resume", "/pause", "/review", "/test-rule"].includes(url.pathname)) return new Response("Not found", { status: 404 });
     const auth = request.headers.get("Authorization") || "";
     const configured = (env.ADMIN_SECRET || "").trim();
     const provided = auth.startsWith("Bearer ") ? auth.slice(7) : "";
@@ -861,9 +1101,9 @@ export default {
         if (url.searchParams.has(key)) internalUrl.searchParams.set(key, url.searchParams.get(key));
       }
       let options;
-      if (url.pathname === "/review") {
+      if (url.pathname === "/review" || url.pathname === "/test-rule") {
         const body = await request.text();
-        if (body.length > 4096) return Response.json({ ok: false, error: "Request too large" }, { status: 413 });
+        if (body.length > 8192) return Response.json({ ok: false, error: "Request too large" }, { status: 413 });
         options = { method: "POST", body, headers: { "Content-Type": "application/json" } };
       }
       const response = await coordinator(env).fetch(internalUrl.toString(), options);

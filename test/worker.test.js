@@ -619,3 +619,128 @@ test('owner comments and replies are recognized by ID when username is absent', 
   assert.deepEqual(f.store.data.processed, ['c1', 'c2']);
   assert.equal(f.calls.some(call => call.url.includes('/messages')), false);
 });
+
+test('webhook verification, signature, account filtering, deduplication and alarm processing', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/m1?fields=')) return json({ id: 'm1', media_product_type: 'REELS' });
+    if (url.includes('/c1?fields=')) return json(comment());
+  } });
+  f.store.setAlarm = async (when) => { f.store.alarmAt = when; };
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  const env = { ...f.env, META_APP_SECRET: 'app-secret', WEBHOOK_VERIFY_TOKEN: 'verify', SWEEP_COORDINATOR: { idFromName: () => 'global', get: () => ({ fetch: (url, options) => object.fetch(new Request(url, options)) }) } };
+  const verify = await worker.fetch(new Request('https://site/webhook?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=abc'), env);
+  assert.equal(await verify.text(), 'abc');
+  assert.equal((await worker.fetch(new Request('https://site/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=abc'), env)).status, 403);
+  const payload = JSON.stringify({ object: 'instagram', entry: [
+    { id: 'other', changes: [{ field: 'comments', value: { id: 'ignored', media: { id: 'm1' } } }] },
+    { id: 'ig', changes: [{ field: 'comments', value: { id: 'c1', media: { id: 'm1', media_product_type: 'REELS' } } }, { field: 'comments', value: { id: 'c1', media: { id: 'm1' } } }] },
+  ] });
+  const { createHmac } = await import('node:crypto');
+  const signature = 'sha256=' + createHmac('sha256', 'app-secret').update(payload).digest('hex');
+  const post = (sig, body = payload) => worker.fetch(new Request('https://site/webhook', { method: 'POST', headers: { 'X-Hub-Signature-256': sig }, body }), env);
+  assert.equal((await post('sha256=' + '0'.repeat(64))).status, 403);
+  assert.equal((await post(signature, payload + ' ')).status, 403);
+  await withFetch(f.fetcher, async () => {
+    assert.equal((await post(signature)).status, 200);
+    assert.equal((await post(signature)).status, 200);
+    assert.equal((await f.store.get('webhookQueue')).length, 1);
+    assert.ok(f.store.alarmAt);
+    await object.alarm();
+    assert.equal((await f.store.get('webhookQueue')).length, 0);
+    assert.equal((await post(signature)).status, 200);
+    assert.equal((await f.store.get('webhookQueue')).length, 0);
+    assert.equal(f.calls.filter((call) => call.url.includes('/messages')).length, 1);
+    assert.equal((await f.store.get('stats')).days[new Date().toISOString().slice(0, 10)].sent, 1);
+  });
+});
+
+test('webhook keeps paused events and resumes processing without duplicate sends', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/m1?fields=')) return json({ id: 'm1', media_product_type: 'REELS' });
+    if (url.includes('/c1?fields=')) return json(comment());
+  } });
+  f.store.setAlarm = async (when) => { f.store.alarmAt = when; };
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  const request = (path, body) => object.fetch(new Request('https://coordinator/' + path, { method: 'POST', body: body && JSON.stringify(body) }));
+  await withFetch(f.fetcher, async () => {
+    await request('pause');
+    await request('webhook-queue', [{ commentId: 'c1', mediaId: 'm1' }]);
+    await object.alarm();
+    assert.equal((await f.store.get('webhookQueue')).length, 1);
+    assert.equal(f.calls.filter((call) => call.url.includes('/messages')).length, 0);
+    assert.equal((await (await request('run')).json()).paused, true);
+    assert.equal((await (await object.fetch(new Request('https://coordinator/run?dry=1'))).json()).sentThisRun, 1);
+    await request('resume');
+    // Resume should make the queued item immediately eligible, not wait 15 minutes.
+    const queue = await f.store.get('webhookQueue');
+    assert.ok(queue[0].nextAt <= Date.now() + 1000);
+    await object.alarm();
+    assert.equal((await f.store.get('webhookQueue')).length, 0);
+    assert.equal(f.calls.filter((call) => call.url.includes('/messages')).length, 1);
+  });
+});
+
+test('rule tester selects per-reel variants without sending or mutating delivery state', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('sheet.test')) return new Response('keywords,dm_message,active,media_id,dm_variants\nguide,first,YES,m1,second|||third\nguide,general,YES,,');
+  } });
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    const req = (mediaId) => object.fetch(new Request('https://coordinator/test-rule', { method: 'POST', body: JSON.stringify({ text: 'send guide', mediaId }) }));
+    const specific = await (await req('m1')).json();
+    assert.deepEqual(specific.rule.variants, ['first', 'second', 'third']);
+    assert.equal((await (await req('m2')).json()).rule.variants[0], 'general');
+  });
+  assert.deepEqual(f.store.data, freshState());
+  assert.equal(f.calls.filter((call) => call.options.method === 'POST').length, 0);
+});
+
+test('dashboard endpoints require authentication and use correct methods', async () => {
+  const env = { ADMIN_SECRET: 'secret' };
+  for (const path of ['/pause', '/resume', '/test-rule', '/review', '/status']) {
+    assert.equal((await worker.fetch(new Request('https://site' + path), env)).status, 401);
+  }
+  assert.equal((await worker.fetch(new Request('https://site/pause', { headers: { Authorization: 'Bearer secret' } }), env)).status, 405);
+});
+
+test('repeated identical issue is deduplicated for thirty minutes', async () => {
+  const f = fixture();
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  await object.issue('sheet', 'Sheet unavailable');
+  await object.issue('sheet', 'Sheet unavailable');
+  assert.equal((await f.store.get('issues')).length, 1);
+});
+
+test('ambiguous webhook send is reconciled without retrying the DM', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/m1?fields=')) return json({ id: 'm1', media_product_type: 'REELS' });
+    if (url.includes('/c1?fields=')) return json(comment());
+    if (url.includes('/messages')) throw Error('network lost after dispatch');
+  } });
+  f.store.setAlarm = async () => {};
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    await object.fetch(new Request('https://coordinator/webhook-queue', { method: 'POST', body: JSON.stringify([{ commentId: 'c1', mediaId: 'm1' }]) }));
+    await object.alarm();
+    assert.equal(f.store.data.pendingDm.cid, 'c1');
+    const queue = await f.store.get('webhookQueue'); queue[0].nextAt = 0; await f.store.put('webhookQueue', queue);
+    await object.alarm();
+    assert.equal(f.store.data.uncertain[0].cid, 'c1');
+    assert.equal(f.calls.filter(call => call.url.includes('/messages')).length, 1);
+    assert.equal((await f.store.get('webhookQueue')).length, 0);
+  });
+});
+
+test('webhook target identity mismatch fails closed and remains queued', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/m1?fields=')) return json({ id: 'different', media_product_type: 'REELS' });
+  } });
+  f.store.setAlarm = async () => {};
+  const object = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    await object.fetch(new Request('https://coordinator/webhook-queue', { method: 'POST', body: JSON.stringify([{ commentId: 'c1', mediaId: 'm1' }]) }));
+    await object.alarm();
+    assert.equal((await f.store.get('webhookQueue'))[0].attempts, 1);
+    assert.equal(f.calls.filter(call => call.url.includes('/messages')).length, 0);
+  });
+});
