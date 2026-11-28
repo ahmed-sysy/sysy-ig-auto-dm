@@ -6,15 +6,35 @@ const now = () => Math.floor(Date.now() / 1000);
 const stamp = () => new Date().toISOString();
 const freshState = () => ({ processed: [], usersByMedia: {}, mediaLastSeen: {}, sentTs: [], cooldownUntil: 0, pendingDm: null });
 class Storage {
-  constructor(state) { this.data = state === undefined ? undefined : structuredClone(state); this.writes = []; this.fail = false; this.other = new Map(); }
-  async get(key) { return structuredClone(key === "state" ? this.data : this.other.get(key)); }
+  constructor(state) { this.raw = state === undefined ? undefined : structuredClone(state); this.writes = []; this.fail = false; this.other = new Map(); }
+  get data() {
+    if (!this.raw || !this.raw.memberKeys) return this.raw;
+    const state = structuredClone(this.raw);
+    state.usersByMedia = {};
+    for (const [media, keys] of Object.entries(state.memberKeys)) state.usersByMedia[media] = keys.flatMap(key => this.other.get(key) || []);
+    delete state.memberKeys;
+    return state;
+  }
+  set data(value) { this.raw = value; }
+  async get(key) { return structuredClone(key === "state" ? this.raw : this.other.get(key)); }
   async put(key, value) {
     if (this.fail) throw Error('storage unavailable');
-    if (key === "state") this.data = structuredClone(value);
+    if (key === "state") this.raw = structuredClone(value);
     else this.other.set(key, structuredClone(value));
     this.writes.push(structuredClone(value));
   }
+  async transaction(fn) {
+    const draft = new Storage(this.raw);
+    draft.other = structuredClone(this.other);
+    draft.fail = this.fail;
+    draft.delete = async (key) => { if (draft.fail) throw Error('storage unavailable'); draft.other.delete(key); };
+    await fn(draft);
+    this.raw = draft.raw;
+    this.other = draft.other;
+    this.writes.push(...draft.writes);
+  }
 }
+
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status });
 const comment = (id = 'c1', user = 'alice', text = 'guide') => ({ id, username: user, text, timestamp: stamp() });
 function fixture({ state = freshState(), comments = [comment()], handle, kv } = {}) {
@@ -31,7 +51,7 @@ function fixture({ state = freshState(), comments = [comment()], handle, kv } = 
     if (url.includes('sheet.test')) return new Response('keywords,dm_message,active,media_id\nguide,hello,YES,');
     if (url.includes('/media?')) return json({ data: [{ id: 'm1', timestamp: stamp(), media_product_type: 'REELS' }] });
     if (url.includes('/comments?')) return json({ data: comments });
-    if (url.includes('/messages') || url.includes('/replies')) return json({ id: 'success' });
+    if (url.includes('/messages') || url.includes('/replies')) return json({ id: 'success', message_id: 'success' });
     throw Error(`unexpected fetch ${url}`);
   };
   return { store, env, calls, fetcher };
@@ -108,6 +128,8 @@ test('definite DM rejection remains eligible for retry', async () => {
   await withFetch(f.fetcher, async () => {
     assert.equal((await runSweep(f.env)).sentThisRun, 0);
     assert.equal(f.store.data.pendingDm, null);
+    assert.equal((await runSweep(f.env)).sentThisRun, 0);
+    f.store.raw.rejected.c1.nextAt = 0;
     assert.equal((await runSweep(f.env)).sentThisRun, 1);
   });
 });
@@ -117,7 +139,7 @@ test('never sends when durable intent cannot be saved', async () => {
   assert.equal(f.calls.filter(c => c.url.includes('/messages')).length, 0);
 });
 test('intent survives failure to checkpoint successful DM', async () => {
-  const f = fixture({ handle(url, opts, store) { if (url.includes('/messages')) { store.fail = true; return json({ id: 'sent' }); } } });
+  const f = fixture({ handle(url, opts, store) { if (url.includes('/messages')) { store.fail = true; return json({ id: 'sent', message_id: 'sent' }); } } });
   await withFetch(f.fetcher, async () => {
     await assert.rejects(runSweep(f.env), /storage unavailable/);
     assert.equal(f.store.data.pendingDm.cid, 'c1');
@@ -249,7 +271,7 @@ test('removes token from allowed paging URLs', async () => {
   const f = fixture({ handle(url) {
     if (url.includes('/comments?')) {
       page++;
-      if (page === 1) return json({ data: [], paging: { next: 'https://graph.instagram.com/v21.0/m1/comments?after=abc&access_token=secret' } });
+      if (page === 1) return json({ data: [], paging: { next: 'https://graph.instagram.com/v26.0/m1/comments?after=abc&access_token=secret' } });
       assert.ok(!url.includes('access_token'));
       return json({ data: [] });
     }
@@ -285,7 +307,7 @@ test('status reports whether token was checked and last run', async () => {
 });
 test('Meta API errors do not expose response body or token', async () => {
   const f = fixture({ handle(url) { if (url.includes('/media?')) return json({ error: { code: 190, message: 'secret token abc' } }, 400); } });
-  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), err => /code 190/.test(err.message) && !err.message.includes('secret')));
+  await withFetch(f.fetcher, async () => { const result = await runSweep(f.env); assert.match(result.reason, /code 190/); assert.ok(!result.reason.includes('secret')); });
 });
 
 test('a generic 403 is not silently treated as a rate limit', () => {
@@ -314,4 +336,286 @@ test('failed sweep is visible in lastRun', async () => {
     assert.equal(status.lastRun.ok, false);
     assert.match(status.lastRun.error, /Missing IG_ACCESS_TOKEN/);
   });
+});
+
+test('recent comments on an old reel remain eligible', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/media?')) return json({ data: [{ id: 'm1', timestamp: '2020-01-01T00:00:00Z', media_product_type: 'REELS' }] });
+  }});
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 1));
+});
+test('long URL message keeps complete text, including template content', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const sample = parseCSV(await readFile(new URL('../ig_rules_template.csv', import.meta.url), 'utf8'))[1][1];
+  assert.equal(buildDmPayload('c1', sample).message.text, sample);
+  const multi = 'Title\nhttps://example.com\nhttps://example.org';
+  assert.equal(buildDmPayload('c1', multi).message.text, multi);
+});
+test('malformed DM success remains pending and does not send public reply', async () => {
+  const f = fixture({ handle(url) { if (url.includes('/messages')) return new Response('not json', { status: 200 }); } });
+  await withFetch(f.fetcher, async () => {
+    const first = await runSweep(f.env);
+    assert.equal(first.ok, false);
+    assert.equal(first.sentThisRun, 0);
+    assert.equal(f.store.data.pendingDm.cid, 'c1');
+    assert.equal(f.calls.some(c => c.url.includes('/replies')), false);
+    await runSweep(f.env);
+    assert.equal(f.store.data.uncertain[0].cid, 'c1');
+  });
+});
+test('2xx Meta error body is not accepted as a successful send', async () => {
+  const f = fixture({ handle(url) { if (url.includes('/messages')) return json({ error: { message: 'failed' } }); } });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 0));
+  assert.equal(f.store.data.pendingDm.cid, 'c1');
+});
+test('authorization errors stop account until explicit resume', async () => {
+  let denied = true;
+  const f = fixture({ handle(url) {
+    if (url.includes('/messages') && denied) return json({ error: { code: 190, message: 'expired' } }, 401);
+  }});
+  const coordinator = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    const result = await (await coordinator.fetch(new Request('https://internal/run'))).json();
+    assert.equal(result.ok, false);
+    assert.match(f.store.data.halted.reason, /code 190/);
+    const count = f.calls.length;
+    assert.equal((await runSweep(f.env)).paused, true);
+    assert.equal(f.calls.length, count);
+    denied = false;
+    assert.equal((await coordinator.fetch(new Request('https://internal/resume', { method: 'POST' }))).status, 200);
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+  });
+});
+test('blocked 4xx comments back off and stop after three attempts', async () => {
+  const f = fixture({ handle(url) { if (url.includes('/messages')) return json({ error: { code: 100 } }, 400); } });
+  await withFetch(f.fetcher, async () => {
+    for (let i = 0; i < 3; i++) {
+      await runSweep(f.env);
+      if (i < 2) f.store.raw.rejected.c1.nextAt = 0;
+    }
+    assert.equal(f.store.data.rejected.c1.blocked, true);
+    const n = f.calls.filter(c => c.url.includes('/messages')).length;
+    await runSweep(f.env);
+    assert.equal(f.calls.filter(c => c.url.includes('/messages')).length, n);
+  });
+});
+test('uncertain send can be acknowledged or explicitly released for retry', async () => {
+  let fail = true;
+  const f = fixture({ handle(url) { if (url.includes('/messages') && fail) { fail = false; throw Error('connection lost'); } } });
+  const c = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    await runSweep(f.env);
+    await runSweep(f.env);
+    assert.equal(f.store.data.uncertain[0].cid, 'c1');
+    const req = new Request('https://internal/review', { method: 'POST', body: JSON.stringify({ commentId: 'c1', action: 'retry' }) });
+    assert.equal((await c.fetch(req)).status, 200);
+    assert.deepEqual(f.store.data.uncertain, []);
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+  });
+});
+test('status retains last failure and works when Sheet fails', async () => {
+  const f = fixture({ handle(url) { if (url.includes('sheet.test')) return new Response('down', { status: 503 }); } });
+  await f.store.put('lastFailure', { ok: false, error: 'previous failure' });
+  const c = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    const response = await c.fetch(new Request('https://internal/status'));
+    assert.equal(response.status, 200);
+    const status = await response.json();
+    assert.equal(status.sheet.ok, false);
+    assert.match(status.sheet.error, /503/);
+    assert.equal(status.lastFailure.error, 'previous failure');
+  });
+});
+test('invalid active value fails closed with row number', async () => {
+  const f = fixture({ handle(url) { if (url.includes('sheet.test')) return new Response('keywords,dm_message,active,media_id\nguide,hi,N0,'); } });
+  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), /active value on CSV row 2/));
+  assert.equal(f.calls.some(c => c.url.includes('/messages')), false);
+});
+test('missing identity and partial reply pages do not send', async () => {
+  const f = fixture({ comments: [
+    { id: 'c1', text: 'guide', timestamp: stamp() },
+    { ...comment('c2', 'bob'), replies: { data: [], paging: { next: 'more' } } },
+  ] });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 0));
+  assert.equal(f.calls.some(c => c.url.includes('/messages')), false);
+});
+test('rotates across reels when send limit stops a sweep early', async () => {
+  const f = fixture({ handle(url) {
+    if (url.includes('/media?')) return json({ data: [
+      { id: 'm1', media_product_type: 'REELS' }, { id: 'm2', media_product_type: 'REELS' },
+    ] });
+    if (url.includes('/m1/comments?')) return json({ data: [comment('c1', 'alice')] });
+    if (url.includes('/m2/comments?')) return json({ data: [comment('c2', 'bob')] });
+  }});
+  f.env.MAX_SENDS_PER_RUN = '1';
+  await withFetch(f.fetcher, async () => {
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+  });
+  assert.deepEqual(f.store.data.processed, ['c1', 'c2']);
+});
+test('comment cursor advances only after a page was completely processed', async () => {
+  const next = 'https://graph.instagram.com/v26.0/m1/comments?after=page2';
+  const f = fixture({ handle(url) {
+    if (url.includes('/comments?after=page2')) return json({ data: [comment('c3', 'carol')] });
+    if (url.includes('/comments?')) return json({ data: [comment('c1', 'alice'), comment('c2', 'bob')], paging: { next } });
+  }});
+  f.env.MAX_SENDS_PER_RUN = '1'; f.env.MAX_COMMENT_PAGES_PER_REEL = '1';
+  await withFetch(f.fetcher, async () => {
+    await runSweep(f.env);
+    assert.equal(f.store.data.commentCursors.m1, undefined);
+    await runSweep(f.env);
+    assert.equal(f.store.data.commentCursors.m1, next);
+    await runSweep(f.env);
+    assert.deepEqual(f.store.data.processed, ['c1', 'c2', 'c3']);
+  });
+});
+test('media pagination reaches later media and wraps', async () => {
+  const next = 'https://graph.instagram.com/v26.0/ig/media?after=second&access_token=unsafe';
+  const f = fixture({ handle(url) {
+    if (url.includes('/media?after=second')) return json({ data: [{ id: 'm2', media_product_type: 'REELS' }] });
+    if (url.includes('/media?')) return json({ data: [{ id: 'm1', media_product_type: 'REELS' }], paging: { next } });
+    if (url.includes('/m2/comments?')) return json({ data: [comment('c2', 'bob')] });
+  }});
+  await withFetch(f.fetcher, async () => {
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+    assert.equal((await runSweep(f.env)).sentThisRun, 1);
+    assert.equal(f.store.data.mediaCursor, null);
+  });
+  assert.equal(f.calls.some(c => c.url.includes('access_token=unsafe')), false);
+});
+test('large legacy media users migrate to bounded chunks', async () => {
+  const legacy = freshState();
+  legacy.usersByMedia.m0 = Array.from({ length: 12000 }, (_, i) => `long-user-name-${i}`);
+  const f = fixture({ kv: { async get() { return legacy; } }, comments: [] });
+  f.store.data = undefined;
+  await withFetch(f.fetcher, () => runSweep(f.env));
+  assert.equal(f.store.data.usersByMedia.m0.length, 12000);
+  assert.ok(f.store.raw.memberKeys.m0.length > 1);
+  assert.equal(f.store.raw.usersByMedia, undefined);
+  for (const key of f.store.raw.memberKeys.m0) assert.ok(Buffer.byteLength(JSON.stringify(f.store.other.get(key))) < 61000);
+});
+test('API version and login host can be configured', async () => {
+  const f = fixture();
+  f.env.META_API_VERSION = 'v25.0'; f.env.META_LOGIN = 'facebook';
+  await withFetch(f.fetcher, () => runSweep(f.env));
+  assert.ok(f.calls.some(c => c.url.startsWith('https://graph.facebook.com/v25.0/')));
+});
+
+test('storage transaction failure cannot partially replace chunked state', async () => {
+  const state = freshState();
+  state.usersByMedia.m0 = Array.from({ length: 6000 }, (_, i) => `user-${i}`);
+  let includeComment = false;
+  const f = fixture({ state, handle(url) { if (url.includes('/comments?')) return json({ data: includeComment ? [comment()] : [] }); } });
+  await withFetch(f.fetcher, async () => {
+    await runSweep(f.env);
+    const before = structuredClone(f.store.data);
+    const transaction = f.store.transaction.bind(f.store);
+    f.store.transaction = fn => transaction(async txn => {
+      let writes = 0;
+      const put = txn.put.bind(txn);
+      txn.put = async (...args) => { if (++writes === 2) throw Error('injected failure'); return put(...args); };
+      return fn(txn);
+    });
+    includeComment = true;
+    await assert.rejects(runSweep(f.env), /injected failure/);
+    assert.deepEqual(f.store.data, before);
+    assert.equal(f.calls.some(c => c.url.includes('/messages')), false);
+  });
+});
+test('last failure survives a later successful run', async () => {
+  let fail = true;
+  const f = fixture({ handle(url) { if (url.includes('sheet.test') && fail) return new Response('down', { status: 503 }); } });
+  const c = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    assert.equal((await c.fetch(new Request('https://internal/run'))).status, 500);
+    fail = false;
+    assert.equal((await c.fetch(new Request('https://internal/run'))).status, 200);
+    const status = await (await c.fetch(new Request('https://internal/status'))).json();
+    assert.equal(status.lastRun.ok, true);
+    assert.match(status.lastFailure.error, /503/);
+  });
+});
+test('malformed media response fails rather than reporting no reels', async () => {
+  const f = fixture({ handle(url) { if (url.includes('/media?')) return json({}); } });
+  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), /missing data/));
+});
+test('review acknowledgment keeps deduplication and clears uncertain record', async () => {
+  let failed = false;
+  const f = fixture({ handle(url) { if (url.includes('/messages') && !failed) { failed = true; throw Error('network'); } } });
+  const c = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    await runSweep(f.env); await runSweep(f.env);
+    const request = new Request('https://internal/review', { method: 'POST', body: JSON.stringify({ commentId: 'c1', action: 'acknowledge' }) });
+    assert.equal((await c.fetch(request)).status, 200);
+    assert.equal(f.store.data.uncertain.length, 0);
+    assert.equal((await runSweep(f.env)).sentThisRun, 0);
+  });
+});
+test('status reports invalid configuration without hiding stored diagnostics', async () => {
+  const f = fixture(); f.env.MAX_DMS_PER_HOUR = '100';
+  await f.store.put('lastFailure', { error: 'earlier' });
+  const c = new SweepCoordinator({ storage: f.store }, f.env);
+  await withFetch(f.fetcher, async () => {
+    const response = await c.fetch(new Request('https://internal/status'));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.configuration.ok, false);
+    assert.equal(data.lastFailure.error, 'earlier');
+  });
+});
+
+test('missing active value fails closed', async () => {
+  const f = fixture({ handle(url) { if (url.includes('sheet.test')) return new Response('keywords,dm_message,active,media_id\nguide,hi,,'); } });
+  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), /active value on CSV row 2/));
+});
+test('missing owner or account configuration prevents sending', async () => {
+  const f = fixture();
+  f.env.OWN_USERNAME = '';
+  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), /Missing OWN_USERNAME/));
+  f.env.OWN_USERNAME = 'owner'; f.env.IG_USER_ID = '';
+  await withFetch(f.fetcher, async () => assert.rejects(runSweep(f.env), /Missing IG_USER_ID/));
+  assert.equal(f.calls.length, 0);
+});
+
+test('old version cursors reset safely after an API version change', async () => {
+  const state = freshState();
+  state.mediaCursor = 'https://graph.instagram.com/v21.0/ig/media?after=old';
+  state.mediaOffset = 2;
+  state.commentCursors = { m1: 'https://graph.instagram.com/v21.0/m1/comments?after=old' };
+  const f = fixture({ state });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 1));
+  assert.ok(!f.calls.some(c => c.url.includes('/v21.0/')));
+  assert.equal(f.store.data.mediaCursor, null);
+});
+test('media rate limits are reported as rateLimited', async () => {
+  const f = fixture({ handle(url) { if (url.includes('/media?')) return json({ error: { code: 4 } }, 429); } });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).rateLimited, true));
+});
+
+test('deduplicates a renamed user using a stable Meta ID', async () => {
+  const f = fixture({ comments: [
+    { ...comment('c1', 'alice'), from: { id: 'user123' } },
+    { ...comment('c2', 'renamed'), from: { id: 'user123' } },
+  ] });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 1));
+  assert.deepEqual(f.store.data.processed, ['c1', 'c2']);
+  assert.deepEqual(f.store.data.usersByMedia.m1, ['alice', 'user123', 'renamed']);
+});
+test('existing username dedupe works when a stable ID appears later', async () => {
+  const state = freshState(); state.usersByMedia.m1 = ['alice'];
+  const f = fixture({ state, comments: [{ ...comment(), from: { id: 'user123' } }, { ...comment('c2', 'renamed'), from: { id: 'user123' } }] });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 0));
+  assert.ok(f.store.data.usersByMedia.m1.includes('user123'));
+  assert.deepEqual(f.store.data.processed, ['c1', 'c2']);
+});
+
+test('owner comments and replies are recognized by ID when username is absent', async () => {
+  const f = fixture({ comments: [
+    { ...comment('c1', ''), from: { id: 'ig' } },
+    { ...comment('c2', 'alice'), replies: { data: [{ from: { id: 'ig' } }] } },
+  ] });
+  await withFetch(f.fetcher, async () => assert.equal((await runSweep(f.env)).sentThisRun, 0));
+  assert.deepEqual(f.store.data.processed, ['c1', 'c2']);
+  assert.equal(f.calls.some(call => call.url.includes('/messages')), false);
 });

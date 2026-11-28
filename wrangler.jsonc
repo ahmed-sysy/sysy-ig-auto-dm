@@ -4,9 +4,7 @@
   "main": "worker.js",
   "compatibility_date": "2026-11-01",
   "triggers": {
-    "crons": [
-      "*/5 * * * *"
-    ]
+    "crons": []
   },
   "kv_namespaces": [
     {
@@ -23,7 +21,9 @@
     "MAX_SENDS_PER_RUN": "5",
     "MAX_DMS_PER_HOUR": "60",
     "MAX_COMMENT_PAGES_PER_REEL": "4",
-    "RATE_LIMIT_COOLDOWN_SEC": "900"
+    "RATE_LIMIT_COOLDOWN_SEC": "900",
+    "META_API_VERSION": "v26.0",
+    "META_LOGIN": "instagram"
   },
   "durable_objects": {
     "bindings": [
