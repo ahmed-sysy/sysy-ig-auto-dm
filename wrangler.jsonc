@@ -11,12 +11,34 @@
   "kv_namespaces": [
     {
       "binding": "STATE_KV",
-      "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+      "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID",
+      "preview_id": "REPLACE_WITH_YOUR_PREVIEW_KV_NAMESPACE_ID"
     }
   ],
   "vars": {
     "IG_USER_ID": "YOUR_IG_BUSINESS_USER_ID",
     "OWN_USERNAME": "your_instagram_username",
-    "SHEET_CSV_URL": "https://docs.google.com/spreadsheets/d/e/YOUR_PUBLISHED_SHEET_ID/pub?output=csv"
-  }
+    "SHEET_CSV_URL": "https://docs.google.com/spreadsheets/d/e/YOUR_PUBLISHED_SHEET_ID/pub?output=csv",
+    "MAX_REELS_TO_SCAN": "3",
+    "MAX_SENDS_PER_RUN": "5",
+    "MAX_DMS_PER_HOUR": "60",
+    "MAX_COMMENT_PAGES_PER_REEL": "4",
+    "RATE_LIMIT_COOLDOWN_SEC": "900"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SWEEP_COORDINATOR",
+        "class_name": "SweepCoordinator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "SweepCoordinator"
+      ]
+    }
+  ]
 }
