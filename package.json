@@ -1,0 +1,16 @@
+{
+  "name": "sysy-ig-auto-dm",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "check:deploy": "wrangler deploy --dry-run"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261127.0-beta",
+    "wrangler": "4.169.0"
+  }
+}
