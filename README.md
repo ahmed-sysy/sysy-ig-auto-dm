@@ -1,133 +1,146 @@
-# Sysy IG Auto-DM — بديل ManyChat (24/7 على Cloudflare Workers + Meta Official API)
+# Sysy IG Auto-DM — A ManyChat alternative on Cloudflare Workers and Meta's official API
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Meta Official API](https://img.shields.io/badge/API-Meta%20Graph%20v26.0-1877F2.svg)](#)
 
-نظام سحابي مفتوح المصدر للرد التلقائي على تعليقات إنستجرام وإرسال رسائل خاصة (DM) على هيئة **بطاقة بزر رسمي (Generic Template Button Card)** — يعمل **24/7** حتى عند إغلاق جهازك ضمن حدود خطة Cloudflare، وتُدار قواعده بالكامل من **Google Sheets** خلال ثوانٍ دون تعديل الكود أو استخراج `media_id`.
+An open-source cloud system that responds to Instagram comments and sends private messages, including a **generic template card with a button** when appropriate. It can run around the clock without your computer, subject to Cloudflare plan limits. Rules are managed through **Google Sheets**, without changing code or requiring a `media_id` for every new Reel.
 
-📖 **الدليل العربي التفصيلي خطوة بخطوة (مع برومبت حل الأعطال والمقارنة الكاملة):**
-[بديل ManyChat مجاني 100%: نظام رد تلقائي لإنستجرام يعمل 24/7 (2026) — نادي القراءة العملية](https://www.prceg.com/2026/11/instagram-auto-dm.html)
----
-
-## ✨ المميزات الرئيسية | Key Features
-
-- **الخطة المجانية:** يمكن استخدامه ضمن حدود Cloudflare Workers وDurable Objects وKV المجانية؛ راجع الحصص والتسعير الحالية لحسابك، فقد تُفرض رسوم عند تجاوزها.
-- **واجهة Meta الرسمية:** يستخدم Graph API (الافتراضي `v26.0`) مع Token؛ تحقق من دعم إصدار API والصلاحيات ونوع الحساب ومراجعة التطبيق قبل النشر، إذ تختلف متطلبات Meta حسب المنتج.
-- **بطاقة DM بزر رسمي (Button Card):** عند وجود رابط ورسالة قصيرة مناسبة، يُرسل بطاقة بزر (`افتح الدليل الآن`). إذا لم تتسع الرسالة، يُرسل النص كاملاً بدلاً من حذفه؛ تحقق من حدود وصيغ Meta لحسابك.
-- **اكتشاف تلقائي لأحدث الريلز:** يفحص الريلز بالتناوب وعلى صفحات متعددة، ويقبل التعليقات الحديثة حتى لو كان الريل قديماً؛ نافذة التعليق الآمنة 6 أيام و23 ساعة — **لا حاجة لـ `media_id`** مع كل منشور جديد.
-- **تقليل التكرار وسقف ميتا:**
-  - يحفظ التعليقات المُعالَجة والمستخدمين لكل ريل في Durable Object (حتى 3,000 معرف تعليق)، وينسّق بين التشغيل المجدول واليدوي.
-  - يتجاهل تلقائياً تعليقاتك الشخصية أو أي تعليق سبق أن رددت عليه يدوياً.
-  - سقف أمان مضبوط: `5` إرسالات كحد أقصى في الدورة الواحدة، و`60` رسالة DM/ساعة، وتهدئة تلقائية لمدة `15` دقيقة (`Auto-Cooldown`) عند أي إشارة Rate Limit (`#4` / `#17` / `#32` / `#613`).
-- **لوحة تحكم آمنة:** حالة الإرسال، التنبيهات، التعليقات الواردة، المراجعة، الإيقاف والاستئناف، تجربة القواعد والإحصاءات.
-- **Webhook للتعليقات:** يستقبل إشعارات Meta الموقعة ويضعها في طابور دائم؛ لا يغني عن تفعيل Cron احتياطياً.
-- **Cron معطّل افتراضياً:** فعّله فقط بعد الإعداد والتجربة الآمنة.
-- **ردود عامة متنوعة:** يختار رداً عاماً عشوائياً تحت التعليق من مصفوفة `PUBLIC_REPLIES`.
+For a detailed step-by-step guide, troubleshooting prompt, and comparison, see the [original Arabic-language guide](https://www.prceg.com/2026/11/instagram-auto-dm.html).
 
 ---
 
-## 🖥️ لوحة التحكم والإشعارات
+## Key features
 
-بعد النشر افتح رابط الـWorker الرئيسي `/` وأدخل `ADMIN_SECRET` من نافذة الاتصال. يُحفظ المفتاح في ذاكرة التبويب فقط حتى إعادة التحميل؛ لا تضعه في الرابط ولا تشاركه. لا تعرض لوحة التحكم على جهاز غير موثوق. تعرض صفحة Activity الإرسالات المرفوضة والمجهولة؛ تحقق من Meta قبل السماح بإعادة محاولة رسالة مجهولة لأن ذلك قد يكررها. Pause يوقف الإرسال الحقيقي المجدول واليدوي وWebhook بعد انتهاء أي تشغيل جارٍ؛ إن ظهرت رسالة انشغال أعد المحاولة. Resume يزيل أيضاً التوقف الناتج عن الصلاحيات، فلا تستخدمه قبل إصلاح المشكلة. تجربة القاعدة وSafe preview لا يرسلان رسائل. لكل كلمة أو Reel أضف صفاً برسالته الخاصة؛ تُطبق أول قاعدة مطابقة حسب ترتيب الصفوف. لمعاينة رسالة Reel محدد أدخل معرفه في المختبر.
-
-### Webhook للتعليقات
-
-1. اضبط سري Cloudflare `META_APP_SECRET` (App Secret الخاص بتطبيق Meta، وليس access token) و`WEBHOOK_VERIFY_TOKEN` (قيمة سرية عشوائية تختارها)، مثلاً عبر `npx wrangler secret put META_APP_SECRET` و`npx wrangler secret put WEBHOOK_VERIFY_TOKEN`. أعد النشر إذا لزم.
-2. في إعدادات Webhooks لدى Meta أضف `https://YOUR_WORKER_HOST/webhook` كـ Callback URL واستخدم نفس قيمة verify token، ثم اشترك في `comments` للحساب/التطبيق؛ راجع صلاحيات Meta وإعدادات نوع تسجيل الدخول. تحقق على حساب تجريبي قبل التشغيل الفعلي. لا يعني ظهور Configured أن اشتراك Meta ناجح.
-3. يتحقق النظام من HMAC SHA-256 على بايتات الطلب قبل قبول إشعارات حساب `IG_USER_ID`، ويستخدم Durable Object وطابوراً محدوداً (1000 حدث) ومعالجة على دفعات مع إعادة محاولة محدودة. قد تصل الأحداث مكررة أو متأخرة، والتعليقات والريلز غير المؤهلة تُتجاهل. فشل التسليم الغامض لا يُعاد تلقائياً. إن امتلأ الطابور أو كان المنسق مشغولاً، يعيد HTTP 503 إلى Meta لتتم إعادة التسليم وفق سياستها؛ لا ضمان لوصول كل إشعار. تظل حدود الإرسال والتهدئة فعالة، ويُحذف الحدث بعد سبعة أيام أو خمس محاولات فاشلة مع تنبيه. فعّل Cron احتياطياً بعد الاختبار لأن webhook وحده ليس ضماناً شاملاً.
-
-### الإحصاءات والتنبيهات
-
-تبدأ المجاميع اليومية بعد تثبيت هذا الإصدار، وتُحفظ حتى 30 يوماً (UTC)؛ لا يوجد تاريخ سابق. Sent يعني أن Meta قبلت الإرسال، وليس إثبات قراءة أو تسليم نهائي. Skipped يعد محاولات فحص، وقد يتكرر لنفس التعليق في تشغيلات مختلفة؛ Errors يعد تحذيرات وأخطاء التشغيل، وليس عدد مستخدمين فريدين. الأرقام تقريبية وقد لا تشمل عملية توقفت قبل تسجيل الملخص. تظهر التنبيهات داخل اللوحة؛ تنبيهات المتصفح تحتاج الإذن وتعمل فقط عندما يكون التبويب مفتوحاً ومتّصلاً ومرئياً. فحص التوكن يدوي من زر Check connection، وليس مراقبة مستمرة لتاريخ انتهاء التوكن.
-
-اختيارياً اضبط `ALERT_WEBHOOK_URL` كسِر على HTTPS endpoint تثق به وتتحكم فيه لتلقي POST بصيغة JSON تحتوي `type`, `text`, `content`؛ اختبر التوافق مع مزودك بنفسك. تتكرر محاولة تنبيه النوع نفسه بعد 30 دقيقة على الأقل، دون ضمان التسليم أو إعادة المحاولة في الخلفية. لا تستخدم URL غير موثوق؛ التحقق من الاسم لا يمنع جميع مخاطر DNS rebinding. لا يحتوي التنبيه على نص التعليق أو مفتاح الوصول.
+- **Cloudflare plan:** The project can be used within the free Workers, Durable Objects, and KV allowances. Check your account's current quotas and pricing; charges may apply if you exceed them.
+- **Official Meta API:** Uses Graph API with an access token, defaulting to `v26.0`. Before deployment, verify API version support, permissions, account type, and app review requirements for your Meta product.
+- **DM button card:** When a message includes a link and fits the template, it is sent as a card with a button. If the message is too long, the full text is sent instead of being truncated. Check Meta's supported formats and limits for your account.
+- **Automatic Reel discovery:** Scans Reels across pages in rotation and accepts recent comments even on older Reels. The safety window is six days and 23 hours after the comment; a `media_id` is not required for each new post.
+- **Deduplication and safety limits:**
+  - Stores processed comment IDs and users per Reel in a Durable Object and coordinates scheduled and manual runs. The processed-comment list retains up to 3,000 IDs.
+  - Skips your own comments and comments you have already replied to manually.
+  - Defaults to at most five sends per run and 60 DMs per hour, with a 15-minute cooldown on Meta rate-limit signals (`#4`, `#17`, `#32`, and `#613`).
+- **Dashboard:** View delivery status, alerts, incoming comments, and review items; pause or resume automation; test rules; and see statistics.
+- **Comment webhook:** Accepts signed Meta notifications into a persistent queue. A webhook does not replace a scheduled scan as a fallback.
+- **Cron is disabled by default:** Enable it only after setup and safe testing.
+- **Varied public replies:** Randomly selects a public comment reply from the `PUBLIC_REPLIES` array.
 
 ---
 
-## 🗂️ هيكل المستودع | Repository Structure
+## Dashboard and notifications
+
+After deployment, open the Worker's root URL (`/`) and enter `ADMIN_SECRET` in the connection dialog. The secret remains in the tab's memory only until reload; do not put it in a URL, share it, or use the dashboard on an untrusted device.
+
+The Activity page shows rejected and uncertain sends. **Check Meta before allowing an uncertain send to be retried:** retrying a message that was delivered can create a duplicate. Pause stops scheduled, manual, and webhook-triggered live sends once any in-progress run finishes; if the coordinator reports that it is busy, try again. Resume also clears a halt caused by authorization errors, so fix the problem first.
+
+The rule tester and safe preview do not send messages. Add a separate Sheet row for each keyword or Reel-specific message; the first matching row wins. Enter a Reel ID in the tester to preview a Reel-specific rule.
+
+### Comment webhook
+
+1. Set the Cloudflare secrets `META_APP_SECRET` (your Meta app secret, **not** the access token) and `WEBHOOK_VERIFY_TOKEN` (a random secret value you choose), for example with `npx wrangler secret put META_APP_SECRET` and `npx wrangler secret put WEBHOOK_VERIFY_TOKEN`. Redeploy if needed.
+2. In Meta's Webhooks settings, set `https://YOUR_WORKER_HOST/webhook` as the callback URL and use the same verify token. Subscribe the account/app to `comments`, and review the permissions and login-specific setup required by Meta. Test with a test account before going live. A **Configured** label only means the secrets are present; it does not prove that the Meta subscription works.
+3. The Worker verifies HMAC SHA-256 against the raw request body before accepting events for `IG_USER_ID`. A Durable Object uses a bounded queue of 1,000 events and limited retries. Events may arrive late or more than once, and ineligible comments and Reels are ignored. Ambiguous sends are not automatically retried. If the queue is full or the coordinator is busy, the Worker returns HTTP 503 so Meta can retry according to its own policy; delivery is not guaranteed. Send limits and cooldowns remain in force. An event is removed after seven days or five failed attempts, with an alert. Enable Cron as a fallback after testing, because a webhook alone does not guarantee complete coverage.
+
+> **Live-send warning:** Once a working webhook is subscribed, incoming events can trigger real sends even if Cron remains disabled. Review the rules and perform safe tests before completing the subscription.
+
+### Statistics and alerts
+
+Daily totals start when this version is installed and are retained for up to 30 days in UTC; no earlier history is available. **Sent** means Meta accepted the send, not that it was read or finally delivered. **Skipped** counts processing attempts, so the same comment may be counted across multiple runs. **Errors** counts run warnings and errors, not unique users. These totals are approximate and may omit work interrupted before its summary was recorded.
+
+Alerts appear in the dashboard. Browser notifications require permission and work only while the tab is open, connected, and visible. The **Check connection** button performs a manual token check; it does not continuously monitor token expiration.
+
+Optionally set `ALERT_WEBHOOK_URL` as a secret to an HTTPS endpoint you trust and control. It receives a JSON POST containing `type`, `text`, and `content`; test compatibility with your provider. An alert of the same type is attempted at most once per 30 minutes, with no guaranteed delivery or background retry. Do not use an untrusted URL: hostname checks cannot prevent every DNS-rebinding risk. Alert payloads do not contain comment text or the access token.
+
+---
+
+## Repository structure
 
 ```text
-├── public/                   # لوحة التحكم الثابتة
-├── worker.js                 # Worker وDurable Object المنسق
-├── wrangler.jsonc            # إعدادات Workers وCron وDurable Object وKV
-├── ig_rules_template.csv     # قالب جدول القواعد الجاهز للاستيراد في Google Sheets
-├── LICENSE                   # رخصة MIT مفتوحة المصدر
-├── test/                     # اختبارات Node.js
-├── package.json              # تشغيل الاختبارات
-├── .github/workflows/        # الاختبارات التلقائية
-├── .gitignore                # حماية ملفات الأسرار المحلية (.dev.vars / .wrangler)
-└── README.md                 # دليل التشغيل والتوثيق
+├── public/                   # Static dashboard
+├── worker.js                 # Worker and coordinating Durable Object
+├── wrangler.jsonc            # Workers, Cron, Durable Object, and KV configuration
+├── ig_rules_template.csv     # Rules template for import into Google Sheets
+├── LICENSE                   # MIT license
+├── test/                     # Node.js tests
+├── package.json              # Test and deployment-check scripts
+├── .github/workflows/        # Automated tests
+├── .gitignore                # Excludes local secrets (.dev.vars / .wrangler)
+└── README.md                 # Setup and operations guide
 ```
 
 ---
 
-## 📊 أعمدة لوحة التحكم في Google Sheets (`ig_rules_template.csv`)
+## Google Sheet columns (`ig_rules_template.csv`)
 
-| العمود | الاسم | الوظيفة | مثال |
+| Column | Name | Purpose | Example |
 | :--- | :--- | :--- | :--- |
-| **A** | `keywords` | الكلمات المفتاحية مفصولة بفاصلة إنجليزية أو عربية (يدعم تطبيع الهمزات والتاء المربوطة) | `"يوتيوب, youtube, yt"` |
-| **B** | `dm_message` | نص الرسالة + الرابط (أول سطر عنوان البطاقة، السطر الثاني الوصف، والرابط يتحول لزر) | `"الدليل جاهز 👇\nhttps://example.com"` |
-| **C** | `active` | تفعيل أو إيقاف القاعدة (`YES` / `NO`؛ القيمة مطلوبة وأي قيمة غير معروفة ترفض الورقة) | `YES` |
-| **D** | `media_id` | اختياري — اتركه فارغاً ليعمل على أحدث الريلز تلقائياً | *(فارغ)* |
-| **E** | `dm_variants` | اختياري — بدائل إضافية للرسالة تفصلها `|||`؛ يختار النظام عشوائياً من بينها وبين `dm_message` | `أهلاً!|||مرحباً!` |
+| **A** | `keywords` | Keywords separated by English or Arabic commas; Arabic text normalization is supported. | `"youtube, yt"` |
+| **B** | `dm_message` | Message text and optional link. For a suitable button card, the first line is the title, the second is the description, and the link becomes a button. | `"Your guide is ready\nhttps://example.com"` |
+| **C** | `active` | Enable or disable the rule (`YES` / `NO`). A value is required; an unknown value causes the Sheet to be rejected. | `YES` |
+| **D** | `media_id` | Optional Reel filter. Leave blank to apply the rule to scanned Reels. | *(blank)* |
+| **E** | `dm_variants` | Optional additional message alternatives separated by `|||`. One is selected randomly from these and `dm_message`. | `Hello!|||Welcome!` |
 
 ---
 
-## 🚀 خطوات التثبيت السريعة (15 دقيقة)
+## Quick setup
 
-### 1) إعداد تطبيق Meta الرسمي
-1. افتح [Meta for Developers](https://developers.facebook.com/apps/) وأنشئ تطبيقاً جديداً.
-2. اختر Use Case: **`Manage messaging & content on Instagram`** ثم ادخل إلى **`API setup with Unified login`** (مع ربط Business Portfolio).
-3. أنشئ Access Token صالحاً بالطريقة المناسبة لتسجيل الدخول وحسابك، مع مراجعة انتهاء الصلاحية والصلاحيات المطلوبة في وثائق Meta الحالية. مثلاً، قد يتطلب Instagram Login:
+### 1. Set up the official Meta app
+
+1. Create an app at [Meta for Developers](https://developers.facebook.com/apps/).
+2. Choose the **`Manage messaging & content on Instagram`** use case, then open **`API setup with Unified login`** and connect a Business Portfolio as required.
+3. Create a valid access token for your login method and account. Check its expiration and current permission requirements in Meta's documentation. Instagram Login may require:
    - `instagram_business_basic`
    - `instagram_business_manage_comments`
    - `instagram_business_manage_messages`
-4. احتفظ برقم حسابك **`IG_USER_ID`** واسم المستخدم **`OWN_USERNAME`**.
+4. Record your account's `IG_USER_ID` and `OWN_USERNAME`.
 
-### 2) تجهيز Google Sheet ونشره كـ CSV
-1. أنشئ جدولاً جديداً في Google Sheets واستورد `ig_rules_template.csv` (أو اكتب الأعمدة الأربعة: `keywords`, `dm_message`, `active`, `media_id` مع عمود خامس اختياري `dm_variants`).
-2. من القائمة العلوية: **File → Share → Publish to web**.
-3. اختر الورقة (`Sheet1`)، وغير الصيغة إلى **`Comma-separated values (.csv)`**، ثم انسخ الرابط الناتج (`SHEET_CSV_URL`).
+### 2. Create and publish the Google Sheet as CSV
 
-### 3) إنشاء Workers KV ونشر الـ Worker على Cloudflare
-استخدم Wrangler CLI مع إعداد Durable Object الموجود في المستودع:
+1. Create a Google Sheet and import `ig_rules_template.csv`, or add the four columns `keywords`, `dm_message`, `active`, and `media_id`, followed optionally by `dm_variants`.
+2. Select **File → Share → Publish to web**.
+3. Select the rules sheet, choose **Comma-separated values (.csv)**, and copy the resulting URL as `SHEET_CSV_URL`.
 
-يتطلب إعداد التطوير Node.js 22.12 أو أحدث وCloudflare account. ثبّت الحزم المقفلة أولاً:
+### 3. Create Workers KV and deploy to Cloudflare
+
+Use Wrangler with the Durable Object configuration in this repository. Development requires Node.js 22.12 or newer and a Cloudflare account. Install the locked dependencies first:
 
 ```bash
 npm ci
 npx wrangler login
-# 1. إنشاء مساحة تخزين KV
+# 1. Create a KV namespace.
 npx wrangler kv namespace create STATE_KV
 
-# للتجارب البعيدة، أنشئ مساحة معاينة منفصلة (المحلية تستخدم تخزيناً محلياً):
+# For remote previews, create a separate preview namespace.
+# Local development uses local storage.
 npx wrangler kv namespace create STATE_KV --preview
 
-# 2. ضع id وpreview_id الناتجين في wrangler.jsonc، وحدّث vars، ثم أضف الأسرار:
+# 2. Put the returned id and preview_id in wrangler.jsonc, update vars,
+#    and add the secrets interactively.
 npx wrangler secret put IG_ACCESS_TOKEN
 npx wrangler secret put ADMIN_SECRET
 
-# 3. فحص ونشر أولي: Cron معطّل في الإعداد المرفق
+# 3. Test and deploy. Cron is disabled in the supplied configuration.
 npm test
 npm run check:deploy
 npx wrangler deploy
 ```
 
-> **مهم:** `crons: []` يعطّل الجدولة. بعد فحص `/status` وتجربة `dry=1` أدناه، غيّر `crons` إلى `["*/5 * * * *"]` في `wrangler.jsonc` ثم شغّل `npx wrangler deploy` مجدداً. هذا يبدأ إرسالاً حقيقياً كل خمس دقائق؛ راجع القواعد أولاً. عند ترقية تثبيت موجود، أوقف Cron القديم وانتظر انتهاء تشغيله وانتشار تغيير Cloudflare قبل النشر، ولا تشغّل نسختين في وقت واحد.
+> **Important:** `crons: []` disables scheduled runs. After checking `/status` and testing with `dry=1` below, change `crons` to `["*/5 * * * *"]` in `wrangler.jsonc` and run `npx wrangler deploy` again. This starts real sending every five minutes, so review your rules first. When upgrading an existing installation, stop the old Cron, wait for its runs to finish and the Cloudflare change to propagate, and do not run two versions at the same time.
 
-> يلزم النشر عبر Wrangler بهذا الملف: إعداد `durable_objects` و`migrations` ينشئ التخزين المنسق. لا يكفي نسخ `worker.js` وحده إلى لوحة التحكم. يعمل `STATE_KV` كمصدر استيراد للحالة القديمة فقط؛ اجعل الربط موجوداً حتى عند تثبيت جديد.
+> Deploy using Wrangler and this configuration file: the `durable_objects` and `migrations` settings create the coordinating storage. Copying `worker.js` alone into the dashboard is insufficient. `STATE_KV` is used only to import legacy state, but the binding must remain present even for a new installation.
 
-#### ترقية تثبيت موجود
-1. أوقف Cron وأي تشغيل يدوي للنسخة القديمة، وانتظر انتشار آخر كتابة لـ KV قبل الترقية. احتفظ بنسخة احتياطية من المفتاح `state` في مساحة KV الحالية؛ KV ليس متسقاً فورياً عبر كل المناطق، لذلك قد يتأخر ظهور آخر كتابة.
-2. تحقق أن `STATE_KV` في `wrangler.jsonc` يشير إلى مساحة KV القديمة، ثم انشر باستخدام Wrangler. عند أول طلب `/status` أو `/run` أو Cron، تستورد النسخة الجديدة حالة KV **مرة واحدة** إلى Durable Object؛ تحقق من `/status` بعد النشر. بعد ذلك تصبح حالة Durable Object هي المرجع ولا تُكتب التحديثات إلى KV.
-3. بعد التحقق، فعّل Cron صراحة كما في التعليمات أعلاه. لا تشغّل النسخة القديمة والجديدة معاً ولا ترجع للنسخة القديمة دون خطة استعادة للحالة الجديدة، وإلا قد تتكرر الرسائل. ترحّل النسخة الجديدة مستخدمي الريلز إلى أجزاء داخل Durable Object بشكل ذري؛ احتفظ بنسخة احتياطية قبل الترقية.
-4. الإصدار الافتراضي أصبح `v26.0` ونوع الدخول الافتراضي `instagram`. إذا كنت تستخدم Facebook Login غيّر `META_LOGIN` إلى `facebook`، واختبر الإصدار والصلاحيات مع حساب Meta الحقيقي قبل التفعيل؛ الاختبارات المحلية لا تثبت توافق حسابك.
-5. **تغيير غير متوافق:** عدّل جميع أدواتك القديمة التي كانت تستخدم `?secret=` و`GET /run`. الآن يجب إرسال `Authorization: Bearer <ADMIN_SECRET>` وطلب `POST /run`. الروابط القديمة لا تعمل. إذا سبق وضع السر في رابط، بدّله لأن سجل المتصفح أو سجلات الخوادم قد تحتوي عليه.
+#### Upgrading an existing installation
 
-**حدود مهمة:** يحفظ النظام محاولة الإرسال قبل الاتصال بميتا والنجاح قبل الرد العام. إذا كانت النتيجة غير مؤكدة، لا يعيد الإرسال تلقائياً: تُسجّل في `uncertain` عند الدورة الحقيقية التالية، وقد تكون الرسالة لم تُرسل. راجعها بالطريقة أدناه. أخطاء الصلاحيات توقف الإرسال حتى `/resume`، وأخطاء التعليق الأخرى لها تأخير وإيقاف بعد 3 محاولات. يحتفظ النظام بآخر 3,000 معرف تعليق، ويحذف مستخدمي الريل بعد 7 أيام من آخر مسح له؛ لا توجد ضمانات تكرار أبدية. التعليقات غير المطابقة تبقى مؤهلة عند تغير القواعد. الطلب المتزامن يعود `409`.
+1. Stop Cron and any manual runs of the old version, then wait for the last KV write to propagate. Back up the `state` key in the existing KV namespace. KV is not immediately consistent across all regions, so the latest write may take time to appear.
+2. Ensure that `STATE_KV` in `wrangler.jsonc` points to the old KV namespace, then deploy using Wrangler. On the first `/status`, `/run`, or Cron request, the new version imports KV state into the Durable Object **once**; check `/status` after deployment. The Durable Object then becomes authoritative, and updates are no longer written to KV.
+3. After verification, explicitly enable Cron as described above. Do not run the old and new versions together or roll back without a plan to restore the new state, as either can cause duplicate messages. The new version atomically migrates Reel users into Durable Object chunks; keep a backup before upgrading.
+4. The defaults are API `v26.0` and login type `instagram`. If using Facebook Login, set `META_LOGIN` to `facebook`. Test the version and permissions with your real Meta account before enabling automation; local tests do not establish account compatibility.
+5. **Breaking change:** Update older clients that use `?secret=` or `GET /run`. They must now use `Authorization: Bearer <ADMIN_SECRET>` and `POST /run`. Old URLs no longer work. Rotate any secret previously placed in a URL because it may remain in browser history or server logs.
 
-### اختبارات التطوير
-يتطلب Node.js 22.12 أو أحدث وتثبيت الحزم المقفلة:
+**Important limits:** The system records send intent before contacting Meta and records success before the public reply. If the outcome is ambiguous, it is not automatically retried: it is recorded in `uncertain` on the next live run, and the message may not have been sent. Review it as described below. Authorization errors halt sending until `/resume`; other comment-specific failures back off and stop after three attempts. The system retains the latest 3,000 processed comment IDs and removes Reel users seven days after the Reel was last scanned, so deduplication is not permanent. Unmatched comments remain eligible if rules change. A concurrent request returns `409`.
+
+### Development tests
+
+Node.js 22.12 or newer and the locked dependencies are required:
 
 ```bash
 npm ci
@@ -135,80 +148,84 @@ npm test
 npm run check:deploy
 ```
 
-تتضمن الاختبارات محاكاة Meta وتشغيل workerd محلياً مع Durable Object وKV، ولا ترسل رسائل فعلية. لتأكيد الإعداد قبل النشر استخدم `npm run check:deploy`، ثم اختبر على حسابك باستخدام `dry=1`.
+The tests mock Meta and run local workerd with Durable Object and KV; they do not send real messages. Use `npm run check:deploy` to check deployment configuration, then test your own account with `dry=1`.
 
-### 4) الفحص والاختبار الآمن قبل الإطلاق
+### 4. Check and safely test before launch
 
-الإدارة لم تعد تقبل السر في الرابط. أدخله بشكل مخفي في جلسة shell آمنة (لا تضعه في ملفات أو سجل الأوامر)، واستبدل النطاق:
+Admin endpoints no longer accept the secret in the URL. Enter it without echo in a trusted shell session rather than putting it in a file or command history, and replace the domain:
 
 ```bash
 read -r -s -p 'ADMIN_SECRET: ' ADMIN_SECRET; echo
 BASE='https://YOUR-WORKER.workers.dev'
-# حالة التخزين والقواعد؛ لا يفحص التوكن افتراضياً
+# Storage and rules status; the token is not checked by default.
 curl -fsS -H "Authorization: Bearer $ADMIN_SECRET" "$BASE/status"
-# فحص اختياري حي للتوكن/معرّف الحساب (طلب إلى Meta، وليس فحصاً كاملاً لكل الصلاحيات)
+# Optional live token/account-ID check against Meta; not a full permission check.
 curl -fsS -H "Authorization: Bearer $ADMIN_SECRET" "$BASE/status?check=1"
-# محاكاة دون إرسال
+# Simulate without sending.
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" "$BASE/run?dry=1"
-# إرسال حقيقي بحد أقصى رسالة واحدة — استخدمه فقط عند الاستعداد
+# Real send with a maximum of one message — use only when ready.
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" "$BASE/run?max=1"
 unset ADMIN_SECRET
 ```
 
-قد تظهر وسيطات الأوامر للعمليات المحلية الأخرى؛ استخدم جهازاً موثوقاً واتبع سياسة إدارة الأسرار لديك. شغّل المحاكاة أولاً وراجع قواعدك قبل طلب الإرسال الحقيقي. GET على `/run` يعود `405`، والطلبات دون توثيق صالح تعود `401`، ولا تُقبل `?secret=`.
+Command arguments may be visible to other local processes; use a trusted device and follow your secret-management policy. Run the simulation first and review your rules before requesting a live send. `GET /run` returns `405`; requests without valid authentication return `401`; `?secret=` is not accepted.
 
-### مراجعة الرسائل غير المؤكدة
+### Review uncertain messages
 
-`pendingDm` تعني أن النتيجة لم تُحسم بعد؛ عند الدورة الحقيقية التالية تُنقل إلى `uncertain` ولا تُعاد تلقائياً. اعرض `/status`، ثم تحقق **في Meta** هل وصلت الرسالة قبل أي إعادة. تُظهر الحالة معرّف التعليق والريل والمستخدم؛ تعامل معها كبيانات خاصة.
+`pendingDm` means a send outcome is unresolved. On the next live run it moves to `uncertain` and is not retried automatically. Check `/status`, then verify **in Meta** whether the message arrived before permitting a retry. Status includes the comment, Reel, and user identifiers; treat them as private data.
 
 ```bash
-# بعد إدخال ADMIN_SECRET وBASE كما أعلاه:
-# تأكيد المراجعة دون إعادة إرسال:
+# After entering ADMIN_SECRET and BASE as above:
+# Acknowledge the review without resending.
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" -H 'Content-Type: application/json' \
   --data '{"commentId":"COMMENT_ID","action":"acknowledge"}' "$BASE/review"
-# فقط إذا تحققت أن الرسالة لم تُرسل: السماح بمحاولة جديدة في دورة لاحقة.
-# اختيار retry لرسالة سبق إرسالها قد يسبب تكراراً.
+# Only after verifying that the message was not sent: allow a later retry.
+# Retrying a delivered message can cause a duplicate.
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" -H 'Content-Type: application/json' \
   --data '{"commentId":"COMMENT_ID","action":"retry"}' "$BASE/review"
-# بعد إصلاح سبب رفض تعليق محدد:
+# After fixing the cause of a specific rejected comment:
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" -H 'Content-Type: application/json' \
   --data '{"commentId":"COMMENT_ID","action":"reset_rejection"}' "$BASE/review"
-# بعد إصلاح صلاحيات الحساب/التوكن:
+# After fixing account permissions or token problems:
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_SECRET" "$BASE/resume"
 ```
 
-أعد إدخال السر إذا كنت نفذت `unset ADMIN_SECRET` أعلاه، واحذفه بعد الانتهاء. تُوقف الدورات الجديدة عند تراكم 1,000 نتيجة غير مؤكدة أو 3,000 رفض حتى تتم المراجعة. لا يعيد `/resume` تفعيل التعليقات المرفوضة أو النتائج غير المؤكدة تلقائياً.
+Re-enter the secret if you ran `unset ADMIN_SECRET` above, and remove it again when finished. New live runs stop when 1,000 uncertain outcomes or 3,000 rejected comments accumulate until they are reviewed. `/resume` does not automatically reactivate rejected comments or uncertain outcomes.
 
-### الإعداد والحدود
+### Configuration and limits
 
-يمكن تعديل القيم في `vars` داخل `wrangler.jsonc` ضمن الحدود التالية (قيم افتراضية بين قوسين):
+You can adjust the `vars` in `wrangler.jsonc` within the following ranges; defaults are shown in parentheses:
 
-| المتغير | النطاق | الوظيفة |
+| Variable | Range | Purpose |
 | --- | --- | --- |
-| `MAX_REELS_TO_SCAN` | 1–10 (3) | عدد الريلز في الدورة الواحدة من الصفحة الحالية |
-| `MAX_SENDS_PER_RUN` | 1–5 (5) | الحد الأعلى للإرسال في الدورة |
-| `MAX_DMS_PER_HOUR` | 1–60 (60) | الحد المحلي للساعة |
-| `MAX_COMMENT_PAGES_PER_REEL` | 1–4 (4) | صفحات التعليقات لكل ريل |
-| `RATE_LIMIT_COOLDOWN_SEC` | 60–86400 (900) | مدة التهدئة بالثواني |
-| `META_API_VERSION` | صيغة مثل `v26.0` | إصدار Meta؛ اختبره مع حسابك قبل التفعيل |
-| `META_LOGIN` | `instagram` أو `facebook` | نوع تسجيل الدخول لتحديد نطاق Graph API |
+| `MAX_REELS_TO_SCAN` | 1–10 (3) | Reels scanned per run from the current page |
+| `MAX_SENDS_PER_RUN` | 1–5 (5) | Maximum sends per run |
+| `MAX_DMS_PER_HOUR` | 1–60 (60) | Local hourly send limit |
+| `MAX_COMMENT_PAGES_PER_REEL` | 1–4 (4) | Comment pages scanned per Reel |
+| `RATE_LIMIT_COOLDOWN_SEC` | 60–86400 (900) | Cooldown duration in seconds |
+| `META_API_VERSION` | A version such as `v26.0` | Meta API version; test with your account before enabling |
+| `META_LOGIN` | `instagram` or `facebook` | Login type used to determine the Graph API host |
 
-الكلمات تُطابق ككلمات أو عبارات كاملة بحدود Unicode، بعد تطبيع العربية؛ مثلاً `yt` لا يطابق `city`، و`دليل` لا يطابق `الدليل` إلا إذا أضفتها ككلمة منفصلة. التعليقات ذات التاريخ المفقود أو غير الصالح أو المستقبلي لا تُرسل لها رسائل. يفحص النظام صفحات المنشورات والريلز بالتناوب مع حفظ مؤشرات الصفحات، لذا قد يتأخر الوصول إلى المنشورات القديمة على الحسابات الكبيرة؛ تغير الصفحات لدى Meta أثناء الفحص قد يؤثر على التغطية ولا يوفر ضماناً كاملاً. يختار فقط `media_product_type=REELS`. يستخدم اسم المستخدم ومعرّف Meta عند توفرهما لتقليل التكرار، لكنه لا يستطيع ربط تغيير الاسم إذا لم ترجع Meta معرّفاً ثابتاً. يتجاهل التعليقات التي لا تحتوي هوية مستخدم أو التي تشير إلى وجود صفحات إضافية لردود المالك بدلاً من المجازفة بتكرار الرسالة؛ قد تحتاج لمراجعتها يدوياً. حدود التطبيق المحلية لا تضمن الامتثال لحصص Meta المتغيرة.
+Keywords match complete words or phrases using Unicode boundaries after Arabic normalization; for example, `yt` does not match `city`. Comments with missing, invalid, or future timestamps do not receive messages. The system rotates through media and comment pages using saved cursors, so reaching older posts on large accounts may take time. Changes to Meta's pages during scanning may affect coverage; complete coverage is not guaranteed. Only `media_product_type=REELS` is selected.
 
-### استكشاف الأعطال والمراقبة
+The system uses usernames and Meta IDs when available to reduce duplicates, but cannot reliably link a username change if Meta does not return a stable ID. It skips comments without a user identity or with additional pages of owner replies rather than risk a duplicate; these may require manual review. Local limits do not guarantee compliance with Meta's changing quotas.
 
-- `/status` يعرض `lastRun` و`lastFailure` (آخر فشل محفوظ حتى بعد نجاح أو إيقاف لاحق)، وحالة Sheet والإعدادات، والتهدئة، و`uncertain`، و`rejected`، و`halted`، وحالة `tokenCheck`. عند تعطل Sheet تبقى بيانات التشخيص متاحة. القيمة `not_checked` تعني أنه **لم** يُفحص؛ `check=1` يجري قراءة بسيطة للهوية فقط ولا يضمن صلاحيات الرسائل. في `failed` راجع رمز الخطأ، صلاحية التوكن، معرف الحساب والصلاحيات.
-- `Invalid CSV headers`: انشر الورقة الصحيحة كـ CSV وبالأعمدة الأربعة بالترتيب الموجود في القالب. `No active rules`: فعّل قاعدة لها كلمات ورسالة.
-- `409`: هناك دورة أو طلب حالة آخر جارٍ؛ انتظر. `paused`: انتظر انتهاء التهدئة أو الساعة. عدم وجود نتائج قد يعني أن الريل ليس ضمن أول 25 منشوراً، أو انتهاء نافذة الأمان، أو عدم تطابق كلمة كاملة.
-- عند ظهور `halted`، أصلح التوكن أو الصلاحيات أولاً، ثم استخدم طلب `POST /resume` الموثق لاستئناف الإرسال. أخطاء التعليق المتكررة تظهر في `rejected` ويمكن إعادة تفعيلها عبر `/review` بعد إصلاح السبب.
-- في Development Mode قد تقتصر الاختبارات على الأشخاص المضافين بأدوار مناسبة؛ راجع متطلبات Meta الحالية، مراجعة التطبيق، وضع Live والصلاحيات قبل استخدامه مع الجمهور.
-- راقب سجلات Cloudflare عبر `npx wrangler tail` وسياسات الاحتفاظ/التكاليف. يسجل Cron ملخصاً دون نصوص التعليقات أو أسماء المستخدمين؛ `lastRun` لا يحل محل نظام تنبيهات أو ضمان نجاح التسليم. تختلف أخطاء الشبكة وMeta عن أخطاء الإعداد، وقد تحتاج لاختبار حي بعد مراجعة الصلاحيات.
-- للاختبار المحلي استخدم `npx wrangler dev --local`: Cron لا يعمل تلقائياً، وKV/Durable Object محليان، ولا يمكن تأكيد توكن أو Sheet دون إعداد الشبكة والأسرار. لا تنسخ أسرار الإنتاج لبيئة غير موثوقة.
+### Troubleshooting and monitoring
+
+- `/status` shows `lastRun`, `lastFailure` (retained after a later success or pause), Sheet and configuration status, cooldown, `uncertain`, `rejected`, `halted`, and `tokenCheck`. Diagnostics remain available if the Sheet fails. `not_checked` means the token was **not** checked; `check=1` performs only a basic identity read and does not guarantee messaging permissions. If the check is `failed`, inspect the error code, token validity, account ID, and permissions.
+- `Invalid CSV headers`: Publish the correct sheet as CSV with the first four columns in the template's order. `No active rules`: enable a rule with keywords and a message.
+- `409`: Another sweep or status request is running; wait and retry. If `paused`, wait for the cooldown or hourly limit to expire. No results may mean the Reel is not on the first page of 25 posts, the safety window has expired, or no complete keyword matched.
+- If `halted` appears, fix the token or permissions first, then use authenticated `POST /resume`. Repeated comment-specific errors appear in `rejected` and can be reset through `/review` after fixing the cause.
+- In Meta Development Mode, testing may be limited to people with appropriate roles. Check Meta's current requirements for app review, Live mode, and permissions before using the app with the public.
+- Monitor Cloudflare logs with `npx wrangler tail` and review retention and costs. Cron logs a summary without comment text or usernames. `lastRun` is not a substitute for alerting or a delivery guarantee. Network and Meta errors differ from configuration errors; live testing may be needed after checking permissions.
+- For local testing, use `npx wrangler dev --local`: Cron does not run automatically, and KV and Durable Object storage are local. Token and Sheet checks require appropriate network access and secrets. Do not copy production secrets into an untrusted environment.
 
 ---
 
-## 🔒 تنبيه أمان مهم
-**لا ترفع أبداً** التوكن (`IG_ACCESS_TOKEN`) أو كلمة سر الإدارة (`ADMIN_SECRET`) إلى أي مستودع عام على GitHub. استخدم دائماً Cloudflare Secrets.
+## Security warning
 
-## 📄 الرخصة
-مفتوح المصدر برخصة **MIT** — يمكنك التعديل والاستخدام بحرية لحساباتك ومشاريعك.
+**Never commit** the access token (`IG_ACCESS_TOKEN`), admin secret (`ADMIN_SECRET`), or other secrets to a public GitHub repository. Use Cloudflare Secrets.
+
+## License
+
+Open source under the **MIT License**. You may modify and use it for your accounts and projects.
